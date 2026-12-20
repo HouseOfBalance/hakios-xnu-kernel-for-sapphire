@@ -619,6 +619,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		0x06010001, 0x05900000, 0x90000, 0x059a0000, 0x10000, 177, 0, 1, 1, 4
 	};
 	dt_prop(&w, "sapphire-a610", a610, sizeof(a610));
+	/* KGSL SMMU override counts, static ASID, 3 levels, user GPU
+	 * offset, generic DMA disabled. This does not grant ownership. */
+	const uint32_t smmu[] = { 5, 4, 1, 1, 0xa8000, 1 };
+	dt_prop(&w, "sapphire-smmu", smmu, sizeof(smmu));
 	/* QUP0 SE2, N7 IRQ/reset/AVDD and coordinate limits from the DTB. */
 	const uint32_t n7[] = {
 		0x04a88000, 0x4000, 0x38, 80, 2, 86, 36, 17279, 38399, 10

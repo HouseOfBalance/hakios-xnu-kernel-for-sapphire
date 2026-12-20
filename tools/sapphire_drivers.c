@@ -6,6 +6,8 @@
 #include "../drivers/board/sapphire_gpu_test.h"
 #include "../drivers/board/sapphire_bus_test.h"
 #include "../drivers/board/sapphire_cp_test.h"
+#include "../drivers/board/sapphire_fw_test.h"
+#include "../drivers/board/sapphire_dma_test.h"
 #include "../drivers/board/sapphire_power_test.h"
 #include "../drivers/board/sapphire_touch_test.h"
 #include "../drivers/board/sapphire_irq_test.h"
@@ -26,6 +28,8 @@ int main(void)
         RUN(sapphire_irq_test(pixels));
         RUN(sapphire_power_test(pixels));
         RUN(sapphire_cp_test(pixels));
+        RUN(sapphire_fw_test(pixels));
+        RUN(sapphire_dma_test(pixels));
         for (unsigned j=0; j<16; j++)
             if (pixels[j] != 0xff20d000u+j*13) return 1;
         RUN(sapphire_hid_test(pixels));

@@ -269,17 +269,19 @@ khaje_delay(void *ctx, unsigned us)
 static const struct k7_ops khaje_io = { khaje_map, khaje_unmap, khaje_read, khaje_write, khaje_delay };
 
 int
-darwin_sapphire_a610_start(struct a610_engine *engine, const struct a610_owner *owner,
-    const struct a610_memory *memory, a610_authorize_fn authorize)
+darwin_sapphire_a610_start(struct a610_engine *engine, struct a610_dma *dma,
+    const struct a610_images *images)
 {
 	struct khaje_gpu_profile profile;
 	struct a610_supplies supplies;
 	struct a610_layout layout;
+	struct a610_smmu policy;
 	if (!sapphire_physical() || !engine ||
+	    !sapphire_resources("sapphire-smmu", &policy, sizeof(policy)) ||
 	    !sapphire_resources("sapphire-a610", &profile, sizeof(profile)) ||
 	    !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies)) ||
 	    !sapphire_resources("sapphire-gpu-mmio", &layout, sizeof(layout))) return ENODEV;
-	if (a610_start(engine, &profile, &supplies, &layout, &khaje_io, NULL, owner, memory, authorize)) return 0;
+	if (a610_dma_start(engine, &profile, &supplies, &layout, &policy, &khaje_io, NULL, dma, images)) return 0;
 	return engine->device.held ? EBUSY : ENXIO;
 }
 
@@ -323,6 +325,8 @@ darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
 #include "sapphire_gpu_test.h"
 #include "sapphire_bus_test.h"
 #include "sapphire_cp_test.h"
+#include "sapphire_fw_test.h"
+#include "sapphire_dma_test.h"
 #include "sapphire_power_test.h"
 #include "sapphire_touch_test.h"
 #include "sapphire_irq_test.h"
@@ -384,6 +388,12 @@ sysctl_sapphire_a610 SYSCTL_HANDLER_ARGS
 	}
 	if (!failed) failed = a610_cp_run(&profile, &supplies, &layout, pixels);
 	if (!failed) printf("PASS A610 SQE CP_ME_INIT PM4 fence reset TLBI\n");
+	if (!failed) failed = sapphire_fw_test(pixels);
+	if (!failed) printf("PASS A610 SQE and MDT staging bounds BSS overlap\n");
+	struct a610_smmu policy;
+	if (!failed) failed = !sapphire_resources("sapphire-smmu", &policy, sizeof(policy));
+	if (!failed) failed = a610_dma_run(&profile, &supplies, &layout, &policy, pixels);
+	if (!failed) printf("PASS A610 SMMU LPAE RO RW epoch reset TLBI rebind\n");
 	__atomic_store_n(&running, 0, __ATOMIC_RELEASE);
 	if (failed) {
 		printf("A610 fixture failed at %d\n", failed);

@@ -8,7 +8,9 @@
 struct cp_fixture {
     struct bus_fixture bus;
     struct power_mock owner;
-    volatile uint32_t regs[4096], ring[8192], scratch[1024];
+    volatile uint32_t regs[4096];
+    volatile uint32_t ring[8192] __attribute__((aligned(4096)));
+    volatile uint32_t scratch[1024];
     unsigned mapped, fail_map, stall, packet, bad, reject, writes, authorized_epoch;
 };
 static bool cp_authorize(void *arg, unsigned epoch, const struct a610_memory *memory)
