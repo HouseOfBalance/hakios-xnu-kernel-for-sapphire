@@ -16,12 +16,17 @@ Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
 | What | State |
 | --- | --- |
 | Sapphire target | Xiaomi Redmi Note 13 4G, SM6225-AD / Khaje, ARMv8.0, seven-core topology `{0..3, 0x100..0x103}`. |
-| QEMU | Kernel and Darwin userspace boot on portable QEMU Cortex-A53 with 45/46/47 checks passing across the GPU, touch and GENI milestones. |
-| Adreno 610v2 | RAM-backed PM4, ringbuffer, fence, timeout and fault paths are tested through IOSurface. Physical GPU initialization is still gated. |
-| FocalTech FT3519T | FT3519T report parsing, fractional coordinates, release handling and Darwin touch queue are tested with a GENI FIFO model. |
+| QEMU | The seven-core Cortex-A53 runs passed 48, 49 and 50 checks for touch, GPU recovery and HID respectively. CPU 0 runs a 45-second watchdog. |
+| Adreno 610v2 | The RAM model checks 19 resource transitions, 288 PM4 mutations, reset and TLB acknowledgement. Real power control, firmware authentication and DMA ownership still need a platform provider. |
+| FocalTech FT3519T | SE2 pin and clock metadata, GPIO 80 edge handling, ten contacts, suspend, resume and release on loss are covered by fixtures. The physical GPIO and clock provider remains disabled. |
+| Darwin input | On QEMU, launchd sends ten touch reports through IOHIDResource, reads them from /dev/darwin-hid and draws the decoded events into an IOSurface. |
 | Physical phone | Not tested in this phase. Storage, UFS, A660 and automatic physical-device activation remain disabled. |
 
 "Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
+
+The [Sapphire workflow](.github/workflows/sapphire.yml) builds the loader and Darwin userspace, checks
+the source tree and runs a small seven-core PSCI probe. The full XNU boot uses a separately built kernel,
+OpenDuet and a RAM disk on a local machine. No private boot images are needed by the public workflow.
 
 More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
 [images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
