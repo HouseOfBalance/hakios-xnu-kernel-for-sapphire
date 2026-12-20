@@ -325,12 +325,14 @@ config VIRTIO_SOUND
 config VIRTIO_BLK
 	bool "A disk image of the host"
 	default y
+	depends on !SAPPHIRE_RAM_ONLY
 	help
 	  A virtio block device as /dev/rvblk0 (board/virtio_blk.c).
 
 config SPARSE_IMAGE
 	bool "Part of an image too big to hold, as a device"
 	default y
+	depends on !SAPPHIRE_RAM_ONLY
 	help
 	  /dev/rsp0: the blocks of a sparse image the loader holds (board/sparse.c).
 

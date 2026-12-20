@@ -50,6 +50,13 @@ class Sapphire(unittest.TestCase):
             self.assertFalse(boards.valid_mpidrs(ids, 8))
 
     def test_ram_policy(self):
+        import kconfig
+        blocked = ('QCOM_UFS', 'VIRTIO_BLK', 'SPARSE_IMAGE', 'ADRENO_A6XX', 'IOKIT_GPU', 'IOKIT_MEDIA')
+        config = kconfig.Kconfig()
+        values, _, _ = kconfig.configuration(config, ['sapphire'])
+        forced, _ = config.resolve(dict.fromkeys(blocked, True) | {'SAPPHIRE_RAM_ONLY': True})
+        for profile in (values, forced):
+            self.assertEqual([name for name in blocked if profile[name]], [])
         product = json.loads((ROOT / 'device/xiaomi/sapphire/product.json').read_text())
         self.assertEqual(product['boot']['header_version'], 4)
         self.assertEqual(product['display'], dict(width=1080, height=2400))

@@ -152,7 +152,7 @@ def main(argv=None):
     for warning in warnings:
         print(f'gen_headers: kconfig: {warning}', file=sys.stderr)
     if any(path.stem == 'sapphire' for path in paths):
-        blocked = ('QCOM_UFS', 'ADRENO_A6XX', 'IOKIT_GPU', 'IOKIT_MEDIA')
+        blocked = ('QCOM_UFS', 'VIRTIO_BLK', 'SPARSE_IMAGE', 'ADRENO_A6XX', 'IOKIT_GPU', 'IOKIT_MEDIA')
         if (not values.get('SAPPHIRE_RAM_ONLY') or any(values.get(k) for k in blocked)
                 or not values.get('IOKIT_FRAMEBUFFER')):
             print('gen_headers: incompatible Sapphire storage or graphics policy', file=sys.stderr)
