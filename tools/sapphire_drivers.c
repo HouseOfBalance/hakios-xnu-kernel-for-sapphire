@@ -10,6 +10,7 @@
 #include "../drivers/board/sapphire_hid_test.h"
 
 extern int sapphire_geni_test(void);
+extern int sapphire_panel_test(void);
 int main(void)
 {
     unsigned pixels[16] = {0};
@@ -17,6 +18,7 @@ int main(void)
     fprintf(stderr, "%s failed at line %d\n", #expr, line); return 1; } } while (0)
     for (unsigned i=0; i<128; i++) {
         RUN(sapphire_geni_test());
+        RUN(sapphire_panel_test());
         RUN(sapphire_touch_test(pixels));
         RUN(sapphire_irq_test(pixels));
         RUN(sapphire_power_test(pixels));
@@ -24,6 +26,6 @@ int main(void)
             if (pixels[j] != 0xff20d000u+j*13) return 1;
         RUN(sapphire_hid_test(pixels));
     }
-    puts("PASS SE2, FT3519T, A610 and HID x128");
+    puts("PASS Khaje GPIO GCC AVDD, SE2, FT3519T, A610 and HID x128");
     return 0;
 }

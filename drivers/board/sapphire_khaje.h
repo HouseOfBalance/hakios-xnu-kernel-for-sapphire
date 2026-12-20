@@ -67,6 +67,12 @@ static inline bool k7_restore(struct k7_device *d, unsigned stage)
     while (d->depth && d->changes[d->depth-1].stage>=stage) {
         const struct k7_change *c=&d->changes[d->depth-1];
         if (!k7_update(d,c->reg,c->mask,c->old)) return false;
+        /* Disable our raw detector before draining the last edge. Never
+         * acknowledge a pre-existing latch or one belonging to another owner. */
+        if (c->stage==N7_IRQ && (k7_rd(d,d->irq+12)&1)) {
+            d->ops->write(d->arg,d->irq+12,0);
+            if (k7_rd(d,d->irq+12)&1) return false;
+        }
         /* Hold reset low for at least one millisecond before removing AVDD. */
         if (c->stage==N7_RESET_RELEASE) d->ops->delay(d->arg,1000);
         --d->depth;
@@ -105,7 +111,7 @@ static inline bool k7_map(struct k7_device *d)
     d->se=d->pages[6];
     /* Leave active IRQ owners, pending events and externally controlled
      * pins alone. Never change secure routing or the GIC distributor. */
-    if ((k7_rd(d,d->irq+8)&1) || (k7_rd(d,d->irq+12)&1)) return false;
+    if ((k7_rd(d,d->irq+8)&0x11) || (k7_rd(d,d->irq+12)&1)) return false;
     uintptr_t pins[]={d->pins,d->pins+0x1000,d->irq,d->reset,d->avdd};
     for (unsigned i=0;i<5;i++)
         if ((k7_rd(d,pins[i])&0x1800)==0x800) return false;

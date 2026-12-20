@@ -576,6 +576,7 @@ surface_blit(uint32_t *pixels, uint32_t width, uint32_t height)
 #include "../../drivers/board/sapphire_touch.h"
 #include "../../userland/sapphire_hid.h"
 extern int sapphire_geni_test(void);
+extern int sapphire_panel_test(void);
 
 /* A digitizer with report ID 1, tip switch, 7 pad bits, contact ID
  * and two unsigned 16-bit desktop axes. See MiniIOHIDResource.cpp. */
@@ -646,6 +647,13 @@ touch_stream(struct hid_pipe *h, uint32_t *pixels, unsigned width, unsigned heig
 		return 0;
 	}
 	say("PASS GENI SE2 FIFO ID 5452 NACK 61/62 cancel restore\n");
+	int panel = sapphire_panel_test();
+	if (panel) {
+		say("FAIL PANEL line "); say_number(panel); say("\n");
+		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+		return 0;
+	}
+	say("PASS PANEL SE2 FIFO IRQ80 suspend resume rollback\n");
 	const char *fts = "kern.darwin.sapphire_fts";
 	uint32_t events = 0;
 	size_t size = sizeof(events);

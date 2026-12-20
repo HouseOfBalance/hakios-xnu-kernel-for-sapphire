@@ -16,9 +16,9 @@ Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
 | What | State |
 | --- | --- |
 | Sapphire target | Xiaomi Redmi Note 13 4G, SM6225-AD / Khaje, ARMv8.0, seven-core topology `{0..3, 0x100..0x103}`. |
-| QEMU | The seven-core Cortex-A53 runs passed 48, 49 and 50 checks for touch, GPU recovery and HID respectively. CPU 0 runs a 45-second watchdog. |
+| QEMU | Seven Cortex-A53 cores run XNU. CPU 0 keeps a 45-second watchdog. The test suite includes Khaje register and GENI FIFO models. |
 | Adreno 610v2 | The RAM model checks 19 resource transitions, 288 PM4 mutations, reset and TLB acknowledgement. Real power control, firmware authentication and DMA ownership still need a platform provider. |
-| FocalTech FT3519T | SE2 pin and clock metadata, GPIO 80 edge handling, ten contacts, suspend, resume and release on loss are covered by fixtures. The physical GPIO and clock provider remains disabled. |
+| FocalTech FT3519T | The Khaje backend maps the WEST and EAST TLMM tiles, votes for the QUP0 AHB and SE2 clocks, sequences AVDD and reset, and polls GPIO 80. Activation requires exclusive ownership and a powered I/O rail. Only model registers have been exercised. |
 | Darwin input | On QEMU, launchd sends ten touch reports through IOHIDResource, reads them from /dev/darwin-hid and draws the decoded events into an IOSurface. |
 | Physical phone | Not tested in this phase. Storage, UFS, A660 and automatic physical-device activation remain disabled. |
 
