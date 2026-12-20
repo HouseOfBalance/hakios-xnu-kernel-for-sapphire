@@ -574,12 +574,59 @@ surface_blit(uint32_t *pixels, uint32_t width, uint32_t height)
 #ifdef SAPPHIRE_QMP_TEST
 #include "../../include/board/input.h"
 #include "../../drivers/board/sapphire_touch.h"
+#include "../../userland/sapphire_hid.h"
 extern int sapphire_geni_test(void);
+
+/* A digitizer with report ID 1, tip switch, 7 pad bits, contact ID
+ * and two unsigned 16-bit desktop axes. See MiniIOHIDResource.cpp. */
+static const char digitizer_xml[] =
+	"<dict><key>Product</key><string>Sapphire N7 virtual digitizer</string>"
+	"<key>ReportDescriptor</key><data>"
+	"BQ0JBKEBhQEJIqECCUIVACUBdQGVAYECdQeBAwlRJQl1CIECBQEJMAkxJ///AAB1EJUCgQLAwA=="
+	"</data></dict>";
+struct hid_pipe {
+	long fd;
+	uint32_t connection, device, count;
+	struct sapphire_digitizer state;
+};
+struct hid_packet {
+	struct darwin_hid_record header;
+	uint8_t data[256];
+};
+static int
+hid_read_packet(struct hid_pipe *h, struct hid_packet *p, unsigned type, unsigned size)
+{
+	long n = syscall6(SYS_read, h->fd, (long)p, sizeof(*p), 0, 0, 0);
+	return n == (long)(sizeof(p->header) + ((size+7) & ~7u)) && p->header.type == type &&
+	    p->header.length == size && !p->header.reserved && p->header.time && p->header.device &&
+	    (!h->device || p->header.device == h->device);
+}
+
+/* Feed the composer only what came back from /dev/darwin-hid. */
+static int
+hid_roundtrip(struct hid_pipe *h, struct darwin_touch *event, uint32_t *pixels, unsigned width)
+{
+	uint8_t report[7];
+	struct hid_packet p;
+	struct darwin_touch sample;
+	if (h->count >= 10 || !sapphire_encode(event, report) ||
+	    connect_method(h->connection, 2, &event->time, 1, report, sizeof(report), NULL, 0, NULL, 0) ||
+	    !hid_read_packet(h, &p, DARWIN_HID_REPORT, sizeof(report)) ||
+	    !sapphire_decode(&h->state, p.header.time, p.data, p.header.length, &sample) ||
+	    sample.type != event->type || sample.finger != event->finger || sample.time != event->time ||
+	    sample.x != event->x || sample.y != event->y) return 0;
+	*event = sample;
+	unsigned start = 256 + 16*h->count++;
+	uint32_t color = 0xff000000u | (sample.type << 21) | (sample.finger << 12) | 0xd8;
+	for (unsigned y = 160; y < 176; ++y)
+		for (unsigned x = start; x < start+16; ++x) pixels[y*width+x] = color;
+	return 1;
+}
 
 /* The host uses QMP to feed a virtual tablet. Read the real Darwin event queue.
  * The two test locations are well inside the display, away from its frame. */
 static int
-touch_test(uint32_t *pixels, unsigned width, unsigned height)
+touch_stream(struct hid_pipe *h, uint32_t *pixels, unsigned width, unsigned height)
 {
 	uint32_t x, y;
 	if (!sapphire_touch_point(9, 17279, 38399, &x, &y) || x != 65535 || y != 65535 ||
@@ -616,16 +663,12 @@ touch_test(uint32_t *pixels, unsigned width, unsigned height)
 			ok = 0;
 			break;
 		}
+		if (!hid_roundtrip(h, &event, pixels, width)) { ok = 0; break; }
 		last = event.time;
 		say("FTS event "); say_number(event.type); say(" "); say_number(event.finger);
 		say(" "); say_number(event.x); say(" "); say_number(event.y); say("\n");
-		if (event.type == DARWIN_TOUCH_MOVE) {
-			unsigned cx = event.x * (width - 1) / 65535;
-			unsigned cy = event.y * (height - 1) / 65535;
-			for (unsigned row = cy - 8; row < cy + 8; ++row)
-				for (unsigned col = cx - 8; col < cx + 8; ++col)
-					pixels[row * width + col] = 0xff4ecbb0;
-		}
+		if (event.type == DARWIN_TOUCH_MOVE)
+			ok = sapphire_stamp(pixels, width, height, width, event.x, event.y, 0xff4ecbb0);
 	}
 	if (!ok) {
 		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
@@ -646,6 +689,7 @@ touch_test(uint32_t *pixels, unsigned width, unsigned height)
 			ok = 0;
 			break;
 		}
+		if (!hid_roundtrip(h, &event, pixels, width)) { ok = 0; break; }
 		last = event.time;
 		/* Requantize through the archived panel's range. The tablet already
 		 * reports normalized positions, not physical I2C frames. */
@@ -654,17 +698,37 @@ touch_test(uint32_t *pixels, unsigned width, unsigned height)
 			ok = 0;
 			break;
 		}
-		unsigned cx = x * (width - 1) / 65535, cy = y * (height - 1) / 65535;
-		if (cx < 8 || cy < 8 || cx + 8 > width || cy + 8 > height) {
-			ok = 0;
-			break;
-		}
-		for (unsigned row = cy-8; row < cy+8; row++) {
-			for (unsigned col = cx-8; col < cx+8; col++)
-				pixels[row * width + col] = i ? 0xff9f42ef : 0xffedc329;
-		}
+		ok = sapphire_stamp(pixels, width, height, width, x, y, i ? 0xff9f42ef : 0xffedc329);
 	}
 	return syscall6(SYS_close, fd, 0, 0, 0, 0, 0) == 0 && ok;
+}
+
+static int
+touch_test(uint32_t main_port, uint32_t *pixels, unsigned width, unsigned height)
+{
+	if (width < 416 || height < 176) return 0;
+	struct hid_pipe h = {0};
+	struct hid_packet p;
+	h.fd = syscall6(SYS_open, (long)DARWIN_HID_DEVICE, 0, 0, 0, 0, 0);
+	if (h.fd < 0) return 0;
+	uint32_t service = service_of_class(main_port, "IOHIDResource");
+	h.connection = service ? open_service(service) : 0;
+	release(service);
+	int created = h.connection && !connect_method(h.connection, 0, NULL, 0, digitizer_xml,
+	    sizeof(digitizer_xml), NULL, 0, NULL, 0);
+	int ok = created && hid_read_packet(&h, &p, DARWIN_HID_ADD, sizeof(digitizer_xml));
+	for (unsigned i = 0; ok && i < sizeof(digitizer_xml); i++)
+		if (p.data[i] != (uint8_t)digitizer_xml[i]) ok = 0;
+	if (ok) {
+		h.device = p.header.device;
+		ok = touch_stream(&h, pixels, width, height) && h.count == 10 && !h.state.active;
+	}
+	if (created && connect_method(h.connection, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0)) ok = 0;
+	if (ok) ok = hid_read_packet(&h, &p, DARWIN_HID_REMOVE, 0);
+	release(h.connection);
+	if (syscall6(SYS_close, h.fd, 0, 0, 0, 0, 0) || !ok) return 0;
+	say("PASS HID IOHIDResource add 10 reports remove IOSurface\n");
+	return 1;
 }
 #endif
 
@@ -749,7 +813,7 @@ command_draw(int argc, char **argv)
 			((uint32_t *)base)[y * width + x + 192] = stripe[x];
 	}
 	say("PASS A610 CP RAM wrap fence timeout fault rebind IOSurface\n");
-	if (!touch_test((uint32_t *)base, width, height)) {
+	if (!touch_test(main_port, (uint32_t *)base, width, height)) {
 		say("FAIL TOUCH queue\n");
 		return;
 	}
