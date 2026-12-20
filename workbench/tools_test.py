@@ -6,7 +6,6 @@ import contextlib
 import importlib.util
 import io
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -26,11 +25,10 @@ class Sandbox(unittest.TestCase):
     """A small repository of its own, which the tool is pointed at."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
         subprocess.run(['git', 'init', '-q', str(self.dir)], check=True)
-
-    def tearDown(self):
-        shutil.rmtree(self.dir)
 
     def write(self, name, text):
         path = self.dir / name
@@ -126,6 +124,15 @@ class Translations(Sandbox):
         subprocess.run(['git', '-C', str(self.dir), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x'], check=True)
         return subprocess.run(['git', '-C', str(self.dir), 'rev-parse', '--short=8', 'HEAD'], capture_output=True, text=True,
                               check=True).stdout.strip()
+
+    def test_import_provenance_requires_the_original_blob(self):
+        name = 'docs/guide.zh.md'
+        source = '> 英文原文：[guide.md](guide.md)，译自提交 1234abcd。\n'
+        self.write(name, source)
+        self.translations.IMPORT = self.commit()
+        self.assertEqual(self.run_tool(self.translations, ['--check'])[0], 0)
+        self.write(name, source.replace('1234abcd', 'deadbeef'))
+        self.assertEqual(self.run_tool(self.translations, ['--check'])[0], 1)
 
     def test_a_translation_is_in_step_until_its_original_changes(self):
         first = subprocess.run(['git', '-C', str(self.dir), 'rev-parse', '--short=8', 'HEAD'], capture_output=True, text=True).stdout.strip()

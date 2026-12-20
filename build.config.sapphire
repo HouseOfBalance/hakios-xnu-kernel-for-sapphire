@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # One profile shared by the PE build and the Darwin kernel build.
 if [ -n "${DARWIN:-}" ] && [ "${LOADER_BUILD_CONFIG:-}" = build.config.sapphire ]; then
     . "$DARWIN/build.config.loader"

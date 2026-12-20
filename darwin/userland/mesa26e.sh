@@ -12,7 +12,11 @@ CC=$DR/xnu-deps/host/bin/xnu-clang
 # pacstrip is built by darwin/userland/env.sh (arch/arm64/tools/pacstrip), or PACSTRIP=FILE; looked for before the build
 PACSTRIP=${PACSTRIP:-$RN/../arch/arm64/tools/pacstrip}
 [ -x "$PACSTRIP" ] || { echo "mesa26e.sh: no pacstrip at $PACSTRIP (darwin/userland/env.sh builds it)" >&2; exit 1; }
-cd $B
+cd "$B"
+# The external builder may keep its source archive alongside the unpacked tree.
+if [ -f mesa-26.2.5.tar.xz ]; then
+    echo '794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  mesa-26.2.5.tar.xz' | shasum -a 256 -c -
+fi
 [ -d mesa-26.2.5 ] || { echo "run darwin-renoir tools/mk-mesa.sh once first"; exit 1; }
 export PATH=$B/venv/bin:$PATH
 cat > cross-arm64e.ini <<INI

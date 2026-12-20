@@ -26,6 +26,9 @@ import files  # noqa: E402  (the repository's files: git's list, or a release's)
 
 ROOT = Path(__file__).resolve().parents[1]
 PATTERN = '*.zh.md'
+# This fork imported a snapshot. Keep the upstream revision on unchanged
+# translations, tracking local changes to the original from the import.
+IMPORT = '501bba1a46ed6bf6eb47ff165b3fbfe618596a0b'
 HEADER = re.compile(r'^> (英文|俄文)原文：\[[^\]]+\]\(([^)#\s]+)\)，译自提交 ([0-9a-f]{7,40})。', re.M)
 LINES = 8       # (the header is among a document's first lines, under its title)
 
@@ -65,6 +68,17 @@ def since(original, commit):
     return int(done.stdout.strip() or 0)
 
 
+def tracking_commit(name, commit):
+    if ancestor(commit) or not ancestor(IMPORT):
+        return commit
+    imported = git('rev-parse', '--verify', f'{IMPORT}:{name}')
+    current = git('hash-object', '--', name)
+    if (imported and current and imported.returncode == current.returncode == 0
+            and imported.stdout == current.stdout):
+        return IMPORT
+    return commit
+
+
 def problems():
     """What is wrong with the translations' headers, one line each."""
     found = []
@@ -78,6 +92,7 @@ def problems():
         if not (ROOT / original).is_file():
             found.append(f'{name}: its original {original} is not there')
         elif checkout:
+            commit = tracking_commit(name, commit)
             done = git('cat-file', '-e', f'{commit}^{{commit}}')
             if done is None or done.returncode != 0:
                 found.append(f'{name}: {commit} is not a commit of this repository')
@@ -104,7 +119,11 @@ def main(arguments=None):
             print(f'{name:40} no header (tools/translations.py --check)')
             continue
         original, commit = said
-        count = since(original, commit)
+        base = tracking_commit(name, commit)
+        count = since(original, base)
+        if base != commit:
+            print(f'{name:40} {original} at upstream {commit}: {count} local changes since import {base[:8]}')
+            continue
         state = ('in step' if count == 0 else 'changed since: cannot tell here (no git, or not a commit here)' if count is None
                  else f'{count} commit{"s" if count != 1 else ""} since: git log {commit}..HEAD -- {original}')
         print(f'{name:40} {original} at {commit}: {state}')

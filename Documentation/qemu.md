@@ -52,6 +52,12 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 
 | Command | What it does, and with what of the kernel |
 | --- | --- |
+| **Sapphire console only** | |
+| `battery` | Read the PM7250B battery voltage. |
+| `netup`, `ip`, `chunk` | Start the private tunnel, exchange IPv4 frames and transfer files under `/tmp`. |
+| `remount` | Reattach the RAM-backed APFS scratch disk. |
+| `uname`, `getpid`, `whoami` | Report the kernel, process IDs and effective user. |
+| `timer` | Measure five 20 ms sleeps. |
 | **The shell** (`main.c`) | |
 | `help`, `echo WORDS...`, `clear` | The commands, by group; words said back; the screen emptied (VT100's, which the kernel's video console takes). |
 | `time COMMAND...` | How long a command took on the clock, and of the processors' time in user space and in the kernel (getrusage). |

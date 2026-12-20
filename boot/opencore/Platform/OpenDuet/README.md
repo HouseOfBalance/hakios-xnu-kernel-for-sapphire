@@ -8,7 +8,7 @@ OpenDuet is UEFI on top of a PC's BIOS; this one is UEFI on top of a phone's ABL
 | `OpenDuet.S` | the arm64 Linux image header ABL checks, the drop from EL2 to EL1, the relocation, the stack, the vectors, the MMU switched on |
 | `OpenDuet.c` | the device tree read, the page tables, the payload put in place, the UEFI tables and services, the PE loader |
 | `Swift/Board.swift` | what the bootloader left on, read from its device tree: the screen, the watchdog, a serial port (below) |
-| `Board.S` | that, compiled; made by `tools/mk-duetboard.py` |
+| `Board.S` | that, compiled; made by the upstream mk-duetboard.py generator |
 | `Efi.h` | the UEFI tables and protocols as the specification lays them out |
 | `OpenDuet.ld` | one position-independent image from 0; its bss in the file, so the payload behind it is never under it |
 
@@ -34,7 +34,7 @@ fastboot boot boot.img
     5. loader.efi from the payload, laid out and relocated as a PE32+ program, and started
 ```
 
-On a phone with LK ([Docs/LK.md](../../Docs/LK.md)) the payload is the boot image's RAM disk (`flags`, bit 0): OpenDuet takes it
+On a phone with LK the payload is the boot image's RAM disk (`flags`, bit 0): OpenDuet takes it
 from where `/chosen`'s `linux,initrd-start` says, checks that it is whole and in free RAM, and goes on from step 2.
 
 What is per phone is not in the code but in the config block at 0x40 of the image (`struct duet_config`), which
@@ -62,7 +62,7 @@ Where it stops it writes the step, why, and the value it was looking at: "Stoppe
 free RAM on this phone / value 0x00000000f0000000". A fault writes its vector, ESR, ELR and FAR. If the loader asks for a
 restart, that and its last lines stand there for a minute. On QEMU the same is on the serial port.
 
-The drawing is in `Splash.h`, the letters in `Banner.h` and `Font.h` (made by `tools/mk-splashfont.py` from
+The drawing is in `Splash.h`, the letters in `Banner.h` and `Font.h` (made by the upstream mk-splashfont.py generator from
 Lato Regular, SIL Open Font License).
 
 `opencore qemu EFI --duet` runs the same image in QEMU (`-kernel`, as ABL starts it), its log on the serial port.
@@ -125,8 +125,7 @@ It is the part that reads somebody else's data, and the one in Swift for that: e
 knows where the tree ends. The rest stays C, which the registers and the UEFI's tables are easier in. `Swift/Core.swift` is
 the little of Swift's standard library it needs, for Apple's command line tools, which have none for such a machine.
 
-`Board.S` is in the repository, so a build needs no Swift. After a change in `Swift/`: `tools/mk-duetboard.py`. The tests say
-when that was forgotten, and on a Mac run the Swift itself on whole and damaged trees.
+`Board.S` is in the repository, so a build needs no Swift. Changes in `Swift/` require regenerating the assembly with the upstream generator, which is distributed separately.
 
 ## A register that does not answer
 
