@@ -80,13 +80,30 @@ threads_run(unsigned count, uint32_t rounds, void (*work)(void *))
 	return now_us() - start;
 }
 
-#ifdef SAPPHIRE_QMP_TEST
+#ifdef SAPPHIRE_ADB_CONSOLE
+/* PID 1 runs this once. No worker may finish before the last one starts. */
+static uint32_t arrived, participants;
+static void
+smp_work(void *arg)
+{
+	__atomic_fetch_add(&arrived, 1, __ATOMIC_ACQ_REL);
+	for (unsigned i = 0; __atomic_load_n(&arrived, __ATOMIC_ACQUIRE) < participants; ++i) {
+		if (i == 2000) {
+			__atomic_fetch_add(&threads_done, 1, __ATOMIC_RELEASE);
+			return; /* Missing work fails the total below. */
+		}
+		sleep_us(1000);
+	}
+	thread_work(arg);
+}
+
 int
 sapphire_exercise_cpus(unsigned count)
 {
 	const unsigned rounds = 1u << 24;
+	participants = count;
 	return count && count <= THREADS_MAX && threads_ready() &&
-	    threads_run(count, rounds, thread_work) >= 0 &&
+	    threads_run(count, rounds, smp_work) >= 0 &&
 	    __atomic_load_n(&threads_total, __ATOMIC_ACQUIRE) == (uint64_t)count * (rounds / 2);
 }
 #endif

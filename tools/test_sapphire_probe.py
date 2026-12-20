@@ -29,10 +29,8 @@ if ramdisk:
 expected_affinities = [1]
 if xnu:
     if ramdisk:
-        assert entries['cmdline'] in (b'fw=0 cpus=3\0', b'fw=0 cpus=7\0')
-        expected_affinities += [2, 3]
-        if entries['cmdline'] == b'fw=0 cpus=7\0':
-            expected_affinities += [0x100, 0x101, 0x102, 0x103]
+        counts = {f'fw=0 cpus={n}\0'.encode(): n for n in (3, 4, 7)}
+        expected_affinities = [1, 2, 3, 0x100, 0x101, 0x102, 0x103][:counts[entries['cmdline']]]
     else:
         assert entries['cmdline'] == b'fw=0\0'
     assert entries['kernel'] == Path(sys.argv[4]).read_bytes()

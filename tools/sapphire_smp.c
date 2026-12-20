@@ -38,7 +38,10 @@ __attribute__((used)) static void boot(void)
         while (!(ids[i] = __atomic_load_n(&observed[i], __ATOMIC_ACQUIRE)))
             __asm__ volatile("wfe");
     }
-    if (!sapphire_topology_valid(ids,7,7,1) || sapphire_topology_valid(ids,7,7,0))
+    if (!sapphire_topology_valid(ids,3,3,1) || !sapphire_topology_valid(ids,4,4,1) ||
+        !sapphire_topology_valid(ids,7,7,1) || sapphire_topology_valid(ids,7,7,0) ||
+        sapphire_topology_valid(ids,3,4,1) || sapphire_topology_valid(ids,5,5,1) ||
+        sapphire_topology_valid(ids,4,4,0))
         finish("FAIL topology\n");
     finish("PASS PSCI 1 2 3 100 101 102 103\n");
 }

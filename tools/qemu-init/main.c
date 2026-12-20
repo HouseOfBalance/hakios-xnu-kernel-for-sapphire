@@ -302,22 +302,19 @@ static void check_smp(void)
 {
 	uint64_t count = 0, status = 0;
 	sysctl_number("hw.ncpu", &count);
-	uint32_t mask = count == 7 ? 0xfe : count == 3 ? 0xe : 0;
-	for (int i = 0; mask && i < 200; i++) {
+	uint32_t mask = count == 7 ? 0xfe : count == 4 ? 0x1e : count == 3 ? 0xe : 0;
+	if (!mask || !sapphire_exercise_cpus((unsigned)count)) {
+		say("FAIL SMP workers="); say_number(count); say("\n");
+		return;
+	}
+	say("PASS SMP workers="); say_number(count); say(" barrier and total\n");
+	for (int i = 0; i < 200; i++) {
 		if (!sysctl_number("kern.darwin.sapphire_smp", &status)) break;
 		if ((status & 0xffffff) == mask * 0x010101u && (status >> 24 == 27 || status >> 24 == 19)) {
 			say("PASS SMP GICR timer SGI masks="); say_number(mask);
 			say(" ppi="); say_number(status >> 24); say("\n");
 			return;
 		}
-#ifdef SAPPHIRE_QMP_TEST
-		/* Idle CPUs can go tickless. Give each online CPU work, then
-		 * require the actual timer and IPI masks as before. */
-		if (i == 20 && !sapphire_exercise_cpus((unsigned)count)) {
-			say("FAIL SMP worker launch\n");
-			return;
-		}
-#endif
 		sleep_us(10000);
 	}
 	say("FAIL SMP cpus="); say_number(count); say(" status="); say_number(status); say("\n");

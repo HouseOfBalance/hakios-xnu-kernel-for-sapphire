@@ -107,9 +107,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		return 0;
 	}
 #endif
+	/* Exact matches only. Keep the single-core probe without a cpus argument. */
+	int requested_cpus = str_eq(pi.cmdline, "fw=0") ? 1 :
+	    str_eq(pi.cmdline, "fw=0 cpus=3") ? 3 :
+	    str_eq(pi.cmdline, "fw=0 cpus=4") ? 4 :
+	    str_eq(pi.cmdline, "fw=0 cpus=7") ? 7 : 0;
 	if (pi.resident || pi.resident_rd || pi.firmware_size || pi.board_size ||
-	    picked_args[0] || (!str_eq(pi.cmdline, "fw=0") && !str_eq(pi.cmdline, "fw=0 cpus=3") &&
-	    !str_eq(pi.cmdline, "fw=0 cpus=7"))) {
+	    picked_args[0] || !requested_cpus) {
+		print("Sapphire: refused payload or boot arguments\n");
 		return 0;
 	}
 	checkpoint = 0;
@@ -426,7 +431,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		own_serial |= starts_with(c, "serial=");
 	}
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
-#if defined(SAPPHIRE_VM_SPLIT) && defined(SAPPHIRE_VM)
+#if defined(SAPPHIRE_VM_SPLIT) && defined(SAPPHIRE_VM) && defined(SAPPHIRE_QMP_TEST)
 	base_cmdline = "debug=0x8 serial=3 virtio_input=1 ";
 #endif
 	uint32_t n = 0;
@@ -840,8 +845,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					continue;
 				}
 #ifdef SAPPHIRE_XNU
-				/* The resident loader owns CPU 0. A 3-core run stays in cluster 0. */
-				if (!str_eq(pi.cmdline, "fw=0 cpus=7") && core > 3) continue;
+				/* CPU 0 stays resident. Slot 4 is the first core of cluster 1. */
+				if (core > requested_cpus) continue;
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
 				if (state == 1) {
 #else
@@ -855,13 +860,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 #ifdef SAPPHIRE_XNU
-		int expected = str_eq(pi.cmdline, "fw=0 cpus=7") ? 7 : 3;
 #if defined(SAPPHIRE_VM) && !defined(SAPPHIRE_VM_SPLIT)
 		int split_ids = 0;
 #else
 		int split_ids = 1;
 #endif
-		if (!sapphire_topology_valid(cpu_mpidr, cpu_count, expected, split_ids)) {
+		if (!sapphire_topology_valid(cpu_mpidr, cpu_count, requested_cpus, split_ids)) {
 			print("Sapphire: refused unexpected CPU handoff\n");
 			return 0;
 		}
