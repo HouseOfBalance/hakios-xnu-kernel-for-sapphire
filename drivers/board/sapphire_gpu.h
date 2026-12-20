@@ -9,6 +9,8 @@ enum {
     A610_IRQ = 0x201, A610_STATUS = 0x210, A610_BASE = 0x800,
     A610_BASE_HI = 0x801, A610_CONTROL = 0x802, A610_RPTR = 0x806,
     A610_WPTR = 0x807, A610_FAULT = 0x821, /* register indices in dwords */
+    A610_RPTR_LO = 0x804, A610_RPTR_HI = 0x805, A610_SQE = 0x808,
+    A610_UCODE = 0x830, A610_UCODE_HI = 0x831, A610_RB_CNTL = 0x0800020c,
     A610_WORDS = 8192, A610_BATCH = 25
 };
 struct a610_queue {
@@ -16,6 +18,7 @@ struct a610_queue {
     uint32_t ring_va, scratch_va;
     uint32_t last, expected, pending;
     bool stopped;
+    uint32_t sqe_va; /* zero on the existing pre-initialized lease path */
 };
 enum a610_result { A610_OK, A610_INVALID, A610_BUSY, A610_LOST, A610_TIMEOUT };
 
@@ -40,7 +43,10 @@ static inline uint32_t a610_packet(unsigned op, unsigned n)
 static inline bool a610_bound(const struct a610_queue *q)
 {
     return q->regs[A610_BASE] == q->ring_va && !q->regs[A610_BASE_HI] &&
-        q->regs[A610_CONTROL] == 0x0800020c && !q->regs[A610_FAULT];
+        q->regs[A610_CONTROL] == A610_RB_CNTL && !q->regs[A610_FAULT] &&
+        (!q->sqe_va || (q->regs[A610_UCODE] == q->sqe_va && !q->regs[A610_UCODE_HI] &&
+        q->regs[A610_SQE] == 1 && q->regs[A610_RPTR_LO] == q->scratch_va+128 &&
+        !q->regs[A610_RPTR_HI]));
 }
 
 /* Caller passes mapped spans and the lease only after power, clocks,
@@ -59,7 +65,7 @@ a610_attach(struct a610_queue *q, const struct khaje_gpu_profile *p, bool leased
         ((uintptr_t)ring <= (uintptr_t)scratch ?
         (uintptr_t)scratch - (uintptr_t)ring < ring_bytes :
         (uintptr_t)ring - (uintptr_t)scratch < scratch_bytes)) return A610_INVALID;
-    struct a610_queue candidate = {regs, ring, scratch, ring_va, scratch_va, 0, 0, 0, false};
+    struct a610_queue candidate = {regs, ring, scratch, ring_va, scratch_va, 0, 0, 0, false, 0};
     if (!a610_bound(&candidate)) return A610_INVALID;
     unsigned w = regs[A610_WPTR];
     if (w >= A610_WORDS || w != regs[A610_RPTR] ||

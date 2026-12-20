@@ -266,10 +266,26 @@ khaje_delay(void *ctx, unsigned us)
 	else spin_us(us);
 }
 
+static const struct k7_ops khaje_io = { khaje_map, khaje_unmap, khaje_read, khaje_write, khaje_delay };
+
+int
+darwin_sapphire_a610_start(struct a610_engine *engine, const struct a610_owner *owner,
+    const struct a610_memory *memory)
+{
+	struct khaje_gpu_profile profile;
+	struct a610_supplies supplies;
+	struct a610_layout layout;
+	if (!sapphire_physical() || !engine ||
+	    !sapphire_resources("sapphire-a610", &profile, sizeof(profile)) ||
+	    !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies)) ||
+	    !sapphire_resources("sapphire-gpu-mmio", &layout, sizeof(layout))) return ENODEV;
+	if (a610_start(engine, &profile, &supplies, &layout, &khaje_io, NULL, owner, memory)) return 0;
+	return engine->device.held ? EBUSY : ENXIO;
+}
+
 int
 darwin_sapphire_fts_start(struct sapphire_panel *panel, bool exclusive, bool vio_ready)
 {
-	static const struct k7_ops ops = { khaje_map, khaje_unmap, khaje_read, khaje_write, khaje_delay };
 	struct n7_resources p;
 	struct n7_wiring w;
 	struct k7_layout layout;
@@ -277,7 +293,7 @@ darwin_sapphire_fts_start(struct sapphire_panel *panel, bool exclusive, bool vio
 	    !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
 	    !sapphire_resources("sapphire-se2", &w, sizeof(w)) ||
 	    !sapphire_resources("sapphire-touch-mmio", &layout, sizeof(layout))) return ENODEV;
-	if (sapphire_panel_start(panel, &p, &w, &layout, &ops, NULL, exclusive, vio_ready,
+	if (sapphire_panel_start(panel, &p, &w, &layout, &khaje_io, NULL, exclusive, vio_ready,
 	    sapphire_post, NULL)) return 0;
 	return panel->worker.held || panel->hw.mapped ? EBUSY : ENXIO;
 }
@@ -305,6 +321,8 @@ darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
 }
 #if CONFIG_VIRTIO_INPUT
 #include "sapphire_gpu_test.h"
+#include "sapphire_bus_test.h"
+#include "sapphire_cp_test.h"
 #include "sapphire_power_test.h"
 #include "sapphire_touch_test.h"
 #include "sapphire_irq_test.h"
@@ -355,11 +373,17 @@ sysctl_sapphire_a610 SYSCTL_HANDLER_ARGS
 	if (__atomic_exchange_n(&running, 1, __ATOMIC_ACQUIRE)) return EBUSY;
 	struct a610_supplies supplies;
 	int failed = !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies));
+	struct a610_layout layout;
+	if (!failed) failed = !sapphire_resources("sapphire-gpu-mmio", &layout, sizeof(layout));
+	if (!failed) failed = a610_bus_run(&layout);
+	if (!failed) printf("PASS A610 GPUCC GCC 256 masks 8 votes rollback\n");
 	if (!failed) failed = a610_power_run(&profile, &supplies);
 	if (!failed) {
 		printf("PASS CP A610 19 rollbacks 288 mutations reset TLBI epoch\n");
 		failed = sapphire_gpu_run(&profile, pixels);
 	}
+	if (!failed) failed = a610_cp_run(&profile, &supplies, &layout, pixels);
+	if (!failed) printf("PASS A610 SQE CP_ME_INIT PM4 fence reset TLBI\n");
 	__atomic_store_n(&running, 0, __ATOMIC_RELEASE);
 	if (failed) {
 		printf("A610 fixture failed at %d\n", failed);

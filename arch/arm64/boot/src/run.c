@@ -639,6 +639,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		1,12, 3,8, 1,0, 2,76, 1,12, 2,77
 	};
 	dt_prop(&w, "sapphire-gpu-power", supplies, sizeof(supplies));
+	/* Khaje GPUCC and GCC apertures. No ownership implied. */
+	const uint32_t gpu_mmio[] = { 0x05990000, 0x9000, 0x01400000, 0x1f0000 };
+	dt_prop(&w, "sapphire-gpu-mmio", gpu_mmio, sizeof(gpu_mmio));
 #endif
 	/*
 	 * which machine this is, for the kernel (bsd/dev/board/board.c finds the board's row by it): a board
