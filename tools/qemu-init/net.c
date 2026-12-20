@@ -591,3 +591,134 @@ command_echo_udp(int argc, char **argv)
 	}
 	syscall6(SYS_close, sock, 0, 0, 0, 0, 0);
 }
+
+#ifdef SAPPHIRE_ADB_CONSOLE
+/* A point-to-point interface in the RAM image. Only an ICMP echo or a
+ * datagram to our local port is accepted from the loader transport. */
+static int tun=-1, udp=-1;
+static struct sockaddr_in local_ip={16,2,0xe407,{10,73,0,2},{0}};
+static struct sockaddr_in peer_ip={16,2,0xe507,{10,73,0,1},{0}};
+
+void command_netup(int argc,char **argv)
+{
+	(void)argc; (void)argv;
+	long err;
+	const char *what="socket";
+	if(tun<0) {
+		struct { uint32_t id; char name[96]; } ctl={0,"com.apple.net.utun_control"};
+		struct { uint8_t len,family; uint16_t sys; uint32_t id,unit,reserved[5]; } addr={32,32,2,0,0,{0}};
+		struct { char name[16]; struct sockaddr_in here,there,mask; } alias={
+			{0}, {16,2,0,{10,73,0,2},{0}}, {16,2,0,{10,73,0,1},{0}}, {16,2,0,{255,255,255,255},{0}}};
+		uint32_t size=sizeof(alias.name);
+#define NET_TRY(step,call) do { what=step; if((err=(call))<0) goto fail; } while(0)
+		NET_TRY("tunnel socket", tun=syscall6(SYS_socket,32,SOCK_DGRAM,2,0,0,0));
+		NET_TRY("lookup", syscall6(SYS_ioctl,tun,0xc0644e03,(long)&ctl,0,0,0));
+		addr.id=ctl.id;
+		NET_TRY("connect", syscall6(SYS_connect,tun,(long)&addr,32,0,0,0));
+		NET_TRY("ifname", syscall6(118,tun,2,2,(long)alias.name,(long)&size,0));
+		NET_TRY("UDP", udp=syscall6(SYS_socket,2,SOCK_DGRAM,0,0,0,0));
+		NET_TRY("address", syscall6(SYS_ioctl,udp,SIOCAIFADDR,(long)&alias,0,0,0));
+		NET_TRY("bind", syscall6(SYS_bind,udp,(long)&local_ip,16,0,0,0));
+#undef NET_TRY
+	}
+	say("USB IPv4 10.73.0.2 peer 10.73.0.1\n");
+	show_interfaces(udp);
+	return;
+fail:
+	say_failed("USB IP",what,err);
+	if(tun>=0) syscall6(SYS_close,tun,0,0,0,0,0);
+	if(udp>=0) syscall6(SYS_close,udp,0,0,0,0,0);
+	tun=udp=-1;
+}
+static long packet_read(int fd, uint8_t *buf, int count)
+{
+	if(fd<0 || fd>=32) return -1;
+	uint32_t set=1u<<fd;
+	int64_t tv[2]={0,400000};
+	if(syscall6(93,fd+1,(long)&set,0,0,(long)tv,0)<=0) return -1;
+	return syscall6(SYS_read,fd,(long)buf,count,0,0,0);
+}
+
+static int nibble(char c)
+{
+	if(c>='0' && c<='9') return c-'0';
+	if(c>='a' && c<='f') return c-'a'+10;
+	return -1;
+}
+extern size_t udp_command(char *line,char **text);
+void command_ip(int argc,char **argv)
+{
+	uint8_t frame[1504],*ip=frame+4;
+	frame[0]=frame[1]=frame[2]=0; frame[3]=2;
+	if(tun<0 || argc!=2) {say("run netup first\n");return;}
+	int len=length(argv[1]);
+	if((len&1)||len<58||len>232) return;
+	len/=2;
+	for(int i=0;i<len;i++) {
+		int a=nibble(argv[1][2*i]), b=nibble(argv[1][2*i+1]);
+		if(a<0||b<0) return;
+		ip[i]=a*16+b;
+	}
+	if(ip[0]!=0x45 || ip[2] || ip[3]!=len || ip[6] || ip[7]) return;
+	for(int j=0;j<4;j++) if(ip[12+j]!=peer_ip.addr[j]||ip[16+j]!=local_ip.addr[j]) return;
+	if(ip[9]==17) {
+		if(ip[20]!=7||ip[21]!=229||ip[22]!=7||ip[23]!=228||ip[24]||ip[25]!=len-20) return;
+	} else if(ip[9]!=1||ip[20]!=8||ip[21]!=0) return;
+	if(syscall6(SYS_write,tun,(long)frame,len+4,0,0,0)!=len+4) {say("utun write failed\n");return;}
+	if(ip[9]==17) {
+		char line[128],*answer;
+		long n=packet_read(udp,(uint8_t*)line,127);
+		if(n<=0) {say("UDP timeout\n");return;}
+		line[n]=0;
+		size_t count=udp_command(line,&answer);
+		if(count>1400) {say("reply too large\n");return;}
+		if(syscall6(SYS_sendto,udp,(long)answer,count,0,(long)&peer_ip,16)!= (long)count) {
+			say("UDP send failed\n");return;
+		}
+	}
+	for(int tries=0;tries<4;tries++) {
+		long n=packet_read(tun,frame,sizeof(frame));
+		if(n<0) break;
+		if(n<32 || frame[3]!=2 || ip[0]!=0x45 || ip[19]!=1) continue;
+		for(int i=4;i<n;i++) say_hex_byte(frame[i]);
+		say("\n");return;
+	}
+	say("utun reply timeout\n");
+}
+
+/* Tiny binary file chunks for the USB gateway. No subdirectories or
+ * arbitrary device paths. Each write creates or appends to a RAM file. */
+void command_chunk(int argc,char **argv)
+{
+	if(argc<3||argc>4||length(argv[2])>32||!argv[2][0]) return;
+	for(char *p=argv[2];*p;p++)
+		if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='_'||*p=='-')) return;
+	char path[48]="/tmp/";
+	append(path,5,sizeof(path),argv[2]);
+	uint8_t bytes[512];
+	int reading=same(argv[1],"get");
+	if(!reading && !same(argv[1],"put") && !same(argv[1],"add") && !same(argv[1],"new")) return;
+	long fd=syscall6(SYS_open,(long)path,reading?0:(1|0x200|(same(argv[1],"add")?8:0x400)),0600,0,0,0);
+	if(fd<0) {say("ERR");return;}
+	if(reading && argc==4) {
+		long at=parse_number(argv[3]);
+		if(at>=0 && at<65536 && syscall6(199,fd,at,0,0,0,0)==at) {
+			long n=syscall6(SYS_read,fd,(long)bytes,sizeof(bytes),0,0,0);
+			if(n>=0) {say("DATA ");for(int i=0;i<n;i++) say_hex_byte(bytes[i]);}
+		}
+	} else if(same(argv[1],"new")) say("OK");
+	else if(argc==4) {
+		int n=length(argv[3]);
+		if(!(n&1)&&n<=1024) {
+			for(int i=0;i<n/2;i++) {
+				int a=nibble(argv[3][2*i]),b=nibble(argv[3][2*i+1]);
+				if(a<0||b<0) goto done;
+				bytes[i]=a*16+b;
+			}
+			if(syscall6(SYS_write,fd,(long)bytes,n/2,0,0,0)==n/2) say("OK");
+		}
+	}
+done:
+	syscall6(SYS_close,fd,0,0,0,0,0);
+}
+#endif

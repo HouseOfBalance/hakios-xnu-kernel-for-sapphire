@@ -1,0 +1,15 @@
+# One profile shared by the PE build and the Darwin kernel build.
+if [ -n "${DARWIN:-}" ] && [ "${LOADER_BUILD_CONFIG:-}" = build.config.sapphire ]; then
+    . "$DARWIN/build.config.loader"
+    export KCONFIG_FRAGMENTS="qemu phone sapphire"
+    export LOADER_CFLAGS="$LOADER_CFLAGS --no-default-config -march=armv8-a -mno-outline-atomics -DSAPPHIRE_PROBE -Wno-unused-function"
+    export IDENTITY=/dev/null
+    return 0
+fi
+. "$DARWIN_TREE/build.config.arm64"
+export XNU_CPU_FLAGS="-mcpu=generic -march=armv8-a+nolse -mno-outline-atomics -DXNU_ARMV80=1"
+export XNU_ARMV80=1
+export KCONFIG_FRAGMENTS="qemu phone sapphire"
+if [ "${SAPPHIRE_VM_INPUT:-0}" = 1 ]; then
+    export KCONFIG_FRAGMENTS="$KCONFIG_FRAGMENTS sapphire_vm"
+fi

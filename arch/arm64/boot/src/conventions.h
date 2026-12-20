@@ -26,6 +26,13 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define PAGE_SIZE_MAX       0x4000ULL
 
 #define LOG_PARTITION       u"logdump"
+/*
+ * "boot once" (boot_once.c, and boot/opencore/Library/OcInstallLib.py which writes the record): where in logdump the
+ * record is, past the log; what it begins with ("KRESTOR1"); and the most it carries.
+ */
+#define BOOT_ONCE_AT        0x2000000ULL
+#define BOOT_ONCE_MAGIC     0x31524f545345524bULL
+#define BOOT_ONCE_MOST      0x1c00000ULL
 #define CHECKPOINT_SELFTEST 999
 #define PANIC_LOG_SIZE      0x80000u
 #define NVRAM_BANK_SIZE     0x2000u

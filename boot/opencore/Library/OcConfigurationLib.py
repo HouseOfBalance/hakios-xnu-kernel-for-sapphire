@@ -20,12 +20,17 @@ import difflib
 import hashlib
 import plistlib
 import re
+import subprocess
+import sys
 from pathlib import Path
 
+from . import OcDarwinLib
+from . import OcLkLib as lk
 from . import OcSocLib as socs
+from . import OcUsbLib
 
 CONFIG = 'OC/config.plist'
-OLD_CONFIG = 'HAKIOS/config.plist'                   # (a folder made by OpenCore 0.1)
+OLD_CONFIG = 'DARWIN/config.plist'                   # (a folder made by OpenCore 0.1)
 APPLE_GUID = '7C436110-AB2A-4BBB-A880-FE41995C9F82'   # Apple's NVRAM variables, boot-args among them
 
 # the EFI folder (Docs/Configuration.md, "The EFI folder")
@@ -42,13 +47,13 @@ RESIDENT = 'OC/Darwin/resident.apfs'
 UEFI_DIR = 'OC/UEFI'
 DUET = 'OC/UEFI/OpenDuet.bin'
 BOOT_DTB = 'OC/UEFI/device-tree.dtb'
-PAYLOAD_BASE = 0xF0000000           # where HackiOS's loader looks for its payload (its conventions.h)
+PAYLOAD_BASE = 0xF0000000           # where Darwin's loader looks for its payload (its conventions.h)
 PAYLOAD_ROOM = 0x04000000 - 0x1000  # what OpenDuet keeps for it there (OcDuetLib.PAYLOAD_MAX, less its headers)
 LOGS = 'OC/Logs'
 
-# A first boot: the kernel's log and launchd's picker on the screen. thermal=0: HackiOS's thermal limiter is on by
+# A first boot: the kernel's log and launchd's picker on the screen. thermal=0: Darwin's thermal limiter is on by
 # default and writes a line a second, which scrolls launchd's screen away (seen on a POCO X5 Pro)
-# console_scale=2: the console's 8 x 16 font drawn at 16 x 32, as OpenCore's UIScale 2 (a HackiOS kernel from the
+# console_scale=2: the console's 8 x 16 font drawn at 16 x 32, as OpenCore's UIScale 2 (a Darwin kernel from the
 # console-scale change on; an older one ignores it)
 DEFAULT_ARGS = ['-v', 'cpus=1', 'console_screen=1', 'console_scale=2', 'launchd_unsecure_cache=1', 'thermal=0']
 NEVER = ('ufs_write',)           # the one argument that writes to the phone's storage: only with AllowFlashWrite
@@ -63,13 +68,17 @@ SCHEMA = {
     'Booter': {
         'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1), 'OsVersion': (int, 0),
                      'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048),
+                     # (an ABL phone's config, and one from before 0.8, has none of these)
+                     'Bootloader?': (str, lk.ABL), 'MediaTekHeader?': (bool, False),
+                     'Addresses?': {'Kernel': (int, 0), 'RamDisk': (int, 0), 'Tags': (int, 0)},
                      'Avb': {'Footer': (bool, False), 'PartitionSize': (int, 0), 'Properties': (dict, {}),
                              'KernelCmdline': [(str, '')]}},
         'Loader': {'Path': (str, LOADER), 'FramebufferBase': (int, 0)},
     },
     'DeviceTree': {'Board': (str, f'{DEVICE_TREE}/board.dts'), 'SoC': (str, f'{DEVICE_TREE}/soc.dtsi')},
     'Kernel': {'Path': (str, KERNEL), 'RamDisk': (str, RAMDISK), 'RootImage': (str, DARWIN_ROOT),
-               'Identity': (str, IDENTITY), 'Resident': (str, ''), 'BootLogo': (str, ''),
+               'Identity': (str, IDENTITY), 'Resident': (str, ''), 'BootLogo': (str, ''), 'ImportBoard': (bool, True),
+               'Add': [{'Comment': (str, ''), 'Driver': (str, ''), 'Enabled': (bool, False)}],
                'Firmware': [{'Comment': (str, ''), 'Path': (str, ''), 'Files': (int, 0)}]},
     'Misc': {
         'Boot': {'PickerMode': (str, 'Builtin'), 'ShowPicker': (bool, True), 'Timeout': (int, 5),
@@ -81,13 +90,19 @@ SCHEMA = {
     'NVRAM': {'Add': {APPLE_GUID: {'boot-args': (str, ' '.join(DEFAULT_ARGS))}}},
     'PlatformInfo': {
         'Generic': {'SystemProductName': (str, 'iPhone12,1'), 'SystemName': (str, 'iPhone 11'),
-                    'System': (str, 'iOS'), 'Build': (str, '24B119')},
+                    'System': (str, 'iOS'), 'Build': (str, '24B119'),
+                    # the identity Darwin is given (OcSmbiosLib.py): left out, the seed's
+                    **{f'{k}?': (str, '') for k in ('Seed', 'SystemSerialNumber', 'MLB', 'ECID', 'WiFiAddress',
+                                                    'BluetoothAddress', 'ModelNumber', 'Region', 'DeviceName')}},
         'Phone': {k: (str, '') for k in ('Codename', 'Maker', 'Model', 'MarketName', 'Vendor', 'SoC', 'SoCName',
                                          'Android', 'Fingerprint')},
     },
     'UEFI': {'Driver': (str, DUET), 'DeviceTree': (str, BOOT_DTB), 'DeviceTreeFrom': (str, ''),
              'PayloadBase': (int, PAYLOAD_BASE),
-             'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0)}},
+             # (Layers: where MediaTek's display says which picture is on the screen; Usb: OcUsbLib)
+             'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0), 'Layers?': [(int, 0)]},
+             'Usb?': {'Controller': (str, ''), 'Base': (int, 0), 'Steps': [(str, '')],
+                      'Iommu?': (int, 0), 'Stream?': (int, 0)}},
 }
 
 
@@ -150,7 +165,7 @@ def load(efi: Path) -> dict:
     path = efi / CONFIG
     if not path.is_file():
         if (efi / OLD_CONFIG).is_file():
-            raise ConfigError(f'{efi}: made by OpenCore 0.1 (HAKIOS/config.plist): build it again (opencore build DUMP)')
+            raise ConfigError(f'{efi}: made by OpenCore 0.1 (DARWIN/config.plist): build it again (opencore build DUMP)')
         raise ConfigError(f'{path}: no config.plist (opencore build makes one)')
     return with_failsafes(read(path), SCHEMA)
 
@@ -303,13 +318,15 @@ def check_schema(value, schema, where: str, errors: list, warnings: list):
             errors.append(f'{where}: {_types(kind)} is needed')
 
 
-def check_config(config: dict) -> tuple[list[str], list[str]]:
-    """(errors, warnings) of the config alone, as ocvalidate checks a config.plist."""
+def check_config(config: dict, kernel: bool = True) -> tuple[list[str], list[str]]:
+    """(errors, warnings) of the config alone, as ocvalidate checks a config.plist. KERNEL false: for the UEFI alone."""
     errors, warnings = [], []
     check_schema(config, SCHEMA, '', errors, warnings)
     if errors:
         return errors, warnings
     config = with_failsafes(config, SCHEMA)
+    from . import OcSmbiosLib                      # (which reads configs through this module)
+    errors += OcSmbiosLib.problems(config['PlatformInfo']['Generic'])
     if not config['Booter']['Fastboot']['Product']:
         errors.append('Booter > Fastboot > Product: empty; nothing is booted on a phone that cannot be told')
     given = boot_args(config)
@@ -322,8 +339,8 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
         errors.append('Misc > Security > AllowFlashWrite: only for a Darwin data volume on the flash (boot-args with '
                       'var_apfs=1 and root_apfs=, the kernel then writes nowhere else)')
     vendor = config['PlatformInfo']['Phone']['Vendor']
-    if vendor not in socs.SUPPORTED:
-        errors.append(f'PlatformInfo > Phone > Vendor: HackiOS does not boot {vendor or "unknown"} chips yet (the folder '
+    if kernel and vendor not in socs.SUPPORTED:
+        errors.append(f'PlatformInfo > Phone > Vendor: Darwin does not boot {vendor or "unknown"} chips yet (the folder '
                       'is a draft for a port)')
     boot = config['Misc']['Boot']
     if boot['PickerMode'] != 'Builtin':
@@ -335,7 +352,7 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
     fastboot = config['Booter']['Fastboot']
     avb = fastboot['Avb']
     avb_version = avb['Footer'] and 'com.android.build.boot.os_version' in avb['Properties']
-    if not fastboot['OsVersion'] and not avb_version:
+    if not fastboot['OsVersion'] and not avb_version and not is_lk(config):        # (LK does not look at it)
         (errors if fastboot['HeaderVersion'] >= 3 else warnings).append(
             'Booter > Fastboot > OsVersion: 0, and no AVB footer with com.android.build.boot.os_version; a bootloader '
             'may refuse the image ("missing cmdline or OS version": a Pixel\'s does). opencore dump --root, then '
@@ -356,15 +373,28 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
         errors.append('Booter > Fastboot > PageSize: 2048, 4096 or 16384')
     if config['Booter']['Fastboot']['HeaderVersion'] not in (0, 1, 2, 3, 4):
         errors.append('Booter > Fastboot > HeaderVersion: 0 to 4')
+    if fastboot.get('Bootloader', lk.ABL) not in lk.BOOTLOADERS:
+        errors.append(f'Booter > Fastboot > Bootloader: {" or ".join(lk.BOOTLOADERS)}')
+    elif is_lk(config):
+        if fastboot['HeaderVersion'] > 2 and config['PlatformInfo']['Phone'].get('Vendor') != 'mediatek':
+            errors.append(f'Booter > Fastboot > HeaderVersion: {fastboot["HeaderVersion"]}; LK takes 0 to 2 (MediaTek\'s newer: to 4)')
+        if avb['Footer']:
+            warnings.append('Booter > Fastboot > Avb > Footer: LK does not read it')
+    else:
+        for key in ('Addresses', 'MediaTekHeader'):
+            if any(fastboot[key].values()) if key == 'Addresses' and key in fastboot else fastboot.get(key):
+                warnings.append(f'Booter > Fastboot > {key}: only for Bootloader LK; not used')
+    if any(not 0 <= value < 1 << 32 for value in fastboot.get('Addresses', {}).values()):
+        errors.append('Booter > Fastboot > Addresses: Kernel, RamDisk and Tags are addresses below 4 GiB')
     for where, path in named_paths(config):
         if path.startswith(('/', '\\')) or ':' in path[:3] or '..' in path.replace('\\', '/').split('/'):
             errors.append(f'{where}: {path} is outside the EFI folder; paths are from it (OC/...)')
     base = config['UEFI']['PayloadBase']
     if base <= 0 or base % 0x200000 or base + 0x04000000 > 1 << 39:
-        errors.append(f'UEFI > PayloadBase: {base:#x}; a 2 MiB-aligned address under 512 GiB is needed (HackiOS\'s '
+        errors.append(f'UEFI > PayloadBase: {base:#x}; a 2 MiB-aligned address under 512 GiB is needed (Darwin\'s '
                       f'loader looks at {PAYLOAD_BASE:#x})')
     elif base != PAYLOAD_BASE:
-        warnings.append(f'UEFI > PayloadBase: {base:#x}; HackiOS\'s loader looks for its payload at {PAYLOAD_BASE:#x} '
+        warnings.append(f'UEFI > PayloadBase: {base:#x}; Darwin\'s loader looks for its payload at {PAYLOAD_BASE:#x} '
                         'unless it was built otherwise')
     output = config['UEFI']['Output']
     if config['Booter']['Loader']['FramebufferBase'] and not (output['Width'] and output['Height']):
@@ -373,6 +403,13 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
         errors.append('UEFI > Output > Stride: fewer pixels a line than Width')
     if any(not 0 <= output[k] <= 16384 for k in ('Width', 'Height', 'Stride')):
         errors.append('UEFI > Output: Width, Height and Stride are pixels, 0 to 16384')
+    layers = output.get('Layers', [])
+    if len(layers) > 4 or any(not 0x1000 <= at < 1 << 40 or at % 0x1000 for at in layers):
+        errors.append('UEFI > Output > Layers: the registers of up to 4 of the display\'s units, each on a 4 KiB page')
+    try:
+        OcUsbLib.entry(config['UEFI'].get('Usb', {}))
+    except OcUsbLib.UsbError as error:
+        errors.append(f'UEFI > Usb > {error}')
     fb_base = config['Booter']['Loader']['FramebufferBase']
     if fb_base < 0 or fb_base % 4096:
         errors.append(f'Booter > Loader > FramebufferBase: {fb_base:#x}; a framebuffer starts on a 4 KiB page')
@@ -381,6 +418,11 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
     if not startup_scripts(config):
         warnings.append('Misc > Tools: none enabled; the phone goes straight to its shell')
     return errors, warnings
+
+
+def is_lk(config: dict) -> bool:
+    """Whether the phone's bootloader is LK (Booter > Fastboot > Bootloader; ABL when it does not say)."""
+    return config['Booter']['Fastboot'].get('Bootloader', lk.ABL) == lk.LK
 
 
 def named_paths(config: dict) -> list[tuple[str, str]]:
@@ -397,19 +439,21 @@ def named_paths(config: dict) -> list[tuple[str, str]]:
     return [(where, path) for where, path in found if path]
 
 
-def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
-    """(errors, warnings) of the files the config names."""
+def check_files(efi: Path, config: dict, kernel: bool = True) -> tuple[list[str], list[str]]:
+    """(errors, warnings) of the files the config names. KERNEL false: of those the UEFI alone is made of."""
     errors, warnings = [], []
     uefi = config['UEFI']
     paths = {'Booter > Loader > Path': config['Booter']['Loader']['Path'], 'Kernel > Path': config['Kernel']['Path'],
              'UEFI > Driver': uefi['Driver'], 'DeviceTree > Board': config['DeviceTree']['Board']}
+    if not kernel:
+        del paths['Kernel > Path'], paths['DeviceTree > Board']
     if config['Booter']['Fastboot']['HeaderVersion'] < 3:       # (v3, v4: ABL takes the trees from vendor_boot)
         paths['UEFI > DeviceTree'] = uefi['DeviceTree']
     for key, path in paths.items():
         if not (efi / path).is_file():
             errors.append(f'{key}: {path} is missing')
     commands = ''
-    for path in startup_scripts(config):
+    for path in startup_scripts(config) if kernel else ():
         if not (efi / path).is_file():
             warnings.append(f'Misc > Tools: {path} is missing')
         else:
@@ -424,7 +468,7 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
     # each part what it says it is: a file put in the wrong place boots nothing, and says nothing on the phone
     for key, magic, at, what in (('Booter > Loader > Path', b'MZ', 0, 'a UEFI program (PE)'),
                                  ('Kernel > Path', b'\xcf\xfa\xed\xfe', 0, 'an arm64 Mach-O kernel')):
-        path = efi / paths[key]
+        path = efi / paths.get(key, '')
         if path.is_file():
             with open(path, 'rb') as f:
                 f.seek(at)
@@ -437,21 +481,50 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
             errors.append(f'UEFI > Driver: {uefi["Driver"]} is not OpenDuet (opencore build makes it)')
     if dtb.is_file():
         blob = dtb.read_bytes()
-        if blob[:4] != b'\xd0\x0d\xfe\xed':
-            errors.append(f'UEFI > DeviceTree: {uefi["DeviceTree"]} is not a device tree')
+        try:
+            trees = lk.trees_of(blob)
+        except lk.LkError as error:
+            trees = []
+            errors.append(f'UEFI > DeviceTree: {uefi["DeviceTree"]}: {error}')
         else:
+            if not trees:
+                errors.append(f'UEFI > DeviceTree: {uefi["DeviceTree"]} is not a device tree')
+        if blob[:4] == lk.QCDT_MAGIC:
+            if not is_lk(config):
+                errors.append('UEFI > DeviceTree: a QCDT table, which only LK reads (Booter > Fastboot > Bootloader)')
+            elif config['Booter']['Fastboot']['HeaderVersion']:
+                errors.append('Booter > Fastboot > HeaderVersion: 0 is needed with a QCDT table')
+        if trees:
             clash = payload_clash(blob, uefi['PayloadBase'])
             if clash:
                 errors.append(f'UEFI > PayloadBase: {uefi["PayloadBase"]:#x} is in the phone\'s reserved region {clash}')
         if uefi['DeviceTreeFrom'] == 'live' and config['Booter']['Fastboot']['HeaderVersion'] < 3:
-            warnings.append('UEFI > DeviceTree: the live tree (dtbo\'s overlays already on it): ABL may refuse it; '
+            warnings.append('UEFI > DeviceTree: the live tree (dtbo\'s overlays already on it): the bootloader may refuse it; '
                             'opencore dump --root reads the boot image\'s own')
+    if not kernel:
+        return errors, warnings
     name = config['PlatformInfo']['Phone']['Codename']
-    for key in ('Booter > Loader > Path', 'Kernel > Path'):
+    # a loader and a kernel that read the board from the boot image need not have been built with it
+    imported = False
+    if config['Kernel']['ImportBoard']:
+        data, why = board_data(efi, config)
+        built = [efi / paths[key] for key in ('Booter > Loader > Path', 'Kernel > Path')]
+        if data is None:
+            # (a loader and a kernel that have no table for the phone cannot start it without the boot data)
+            known = all(path.is_file() and b'\0' + name.encode() + b'\0' in path.read_bytes() for path in built)
+            said = warnings if known else errors
+            said.append(f'Kernel > ImportBoard: the board is not put into the image: {why}')
+        else:
+            imported = all(path.is_file() and b'opencore-board' in path.read_bytes() for path in built)
+            switches = {e['Driver']: e['Enabled'] for e in config['Kernel']['Add']}
+            for driver, listed in drivers_of((efi / config['DeviceTree']['Board']).parent, name)[0]:
+                if listed and switches.get(driver) is False:
+                    warnings.append(f'Kernel > Add: "{driver}" is switched off here, though board.dts lists it')
+    for key in () if imported else ('Booter > Loader > Path', 'Kernel > Path'):
         path = efi / paths[key]
         if path.is_file() and b'\0' + name.encode() + b'\0' not in path.read_bytes():
             warnings.append(f'{paths[key]} does not name the board "{name}": built before its package was there, it '
-                            'will not know the phone (HackiOS: tools/device.py add EFI/OC/DeviceTree, then build again)')
+                            'will not know the phone (Darwin: tools/device.py add EFI/OC/DeviceTree, then build again)')
     for path, digest in config.get('#Generated', {}).get('Files', {}).items():
         if (efi / path).is_file() and sha256(efi / path) != digest:
             warnings.append(f'{path}: changed since opencore build')
@@ -497,8 +570,94 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def validate(efi: Path) -> tuple[list[str], list[str]]:
-    """(errors, warnings) of an EFI folder: an error stops a boot, a warning does not."""
+# Kernel > Add's comments: what each driver of the kernel is for
+DRIVER_NAMES = {
+    'cpufreq-epss': 'CPU frequency', 'cpufreq-scmi': 'CPU frequency, asked of the firmware', 'ddr-rpmh': 'Memory speed',
+    'battery-uefi': 'Battery', 'buttons-pmic': 'Power and volume keys', 'adsp': 'Audio DSP (sound, battery manager)',
+    'display-scan': 'Frames without tearing', 'virtio': 'The emulator\'s devices', 'gpu-a660': 'Graphics (Adreno 6xx)',
+    'torch-pm8350c': 'Flashlight', 'touch-goodix': 'Touch screen (Goodix)', 'touch-ft3658u': 'Touch screen (FocalTech)',
+    'touch-ft5x06': 'Touch screen (FocalTech, I2C)', 'speaker-aw88261': 'Speaker', 'haptic-aw86927': 'Vibration',
+    'camera-sm7325': 'Cameras', 'wifi-wcn6750': 'Wi-Fi', 'mic-wcd938x': 'Microphones', 'modem-sm7325': 'Modem',
+    'bluetooth-wcn-uart': 'Bluetooth', 'bluetooth-wcn6750': 'Bluetooth', 'imu-lsm6dso': 'Rotation sensor',
+    'imu-bmi160': 'Rotation sensor',
+}
+
+
+def board_tool(arguments: list[str]) -> tuple[bytes | None, str]:
+    """Darwin's tools/boards.py with ARGUMENTS: (what it printed, '') or (None, why not)."""
+    darwin = OcDarwinLib.find(None)
+    tool = darwin / 'tools/boards.py' if darwin else None
+    if tool is None or not tool.is_file():
+        return None, 'no Darwin checkout here (tools/boards.py)'
+    done = subprocess.run([sys.executable, str(tool), *arguments], capture_output=True)
+    if done.returncode:
+        said = done.stderr.decode(errors='replace').strip().splitlines()
+        return None, said[-1] if said else f'tools/boards.py {arguments[0]} failed'
+    return done.stdout, ''
+
+
+def drivers_of(package: Path, name: str) -> tuple[list[tuple[str, bool]], str]:
+    """The drivers the package can switch: ([(name, whether board.dts lists it)], '') or ([], why not)."""
+    said, why = board_tool(['drivers', name, '--package', str(package)])
+    if said is None:
+        return [], why
+    return [(line.split()[0], line.split()[1] == 'on') for line in said.decode().splitlines()], ''
+
+
+def kernel_add(package: Path, name: str) -> list[dict]:
+    """Kernel > Add as opencore build writes it: a switch for each driver, on where board.dts lists it."""
+    return [{'Comment': DRIVER_NAMES.get(driver, ''), 'Driver': driver, 'Enabled': listed}
+            for driver, listed in drivers_of(package, name)[0]]
+
+
+def with_new_switches(kept: list[dict], made: list[dict]) -> list[dict]:
+    """Kernel > Add of a folder built again: switches set by hand keep the list as it was (merge), and a driver the
+    package has come to have since is added to it."""
+    there = {entry.get('Driver') for entry in kept}
+    return kept + [entry for entry in made if entry['Driver'] not in there]
+
+
+def board_data(efi: Path, config: dict) -> tuple[bytes | None, str]:
+    """The phone of the EFI folder (DeviceTree > Board and the SoC file beside it, with Kernel > Add's switches) as the
+    boot data Darwin's loader and kernel read: (data, '') or (None, why not). What OpenCore's config.plist is to a PC:
+    the phone is described beside the kernel, and the kernel is not built for it."""
+    arguments = ['data', config['PlatformInfo']['Phone']['Codename'], '--package',
+                 str((efi / config['DeviceTree']['Board']).parent)]
+    for entry in config.get('Kernel', {}).get('Add', []):
+        if entry.get('Driver'):
+            arguments += ['--on' if entry.get('Enabled') else '--off', entry['Driver']]
+    return board_tool(arguments)
+
+
+def picker_args(efi: Path, config: dict) -> list[str]:
+    """The boot arguments by which the loader asks what to start (arch/arm64/boot/src/picker.c), where Misc > Boot >
+    ShowPicker is on and the phone's keys are described: spmi { } of the SoC file, buttons { } of the board file."""
+    boot, board = config['Misc']['Boot'], config['DeviceTree']['Board']
+    darwin = OcDarwinLib.find(None)
+    if not boot['ShowPicker'] or boot['Timeout'] <= 0 or not board or darwin is None:
+        return []
+    sys.path.insert(0, str(darwin / 'tools'))
+    try:
+        import boardfile
+        import boards
+        phone = boardfile.parse((efi / board).read_text(), boards.BOARD_SCHEMA)
+        soc = boardfile.parse((efi / board).with_name('soc.dtsi').read_text(), boards.SOC_SCHEMA)
+        spmi, keys = soc['spmi'], phone['buttons']
+        values = (spmi['core'], spmi['cnfg'], spmi['observer'], spmi.get('ee', 0), keys['pon'], keys['volume_up'])
+    except (ImportError, OSError, KeyError, ValueError):
+        return []
+    except Exception as error:                      # (boardfile.FileError: validate says what is wrong with the file)
+        if type(error).__name__ != 'FileError':
+            raise
+        return []
+    finally:
+        sys.path.remove(str(darwin / 'tools'))
+    return [f'picker={boot["Timeout"]}', 'pickerkeys=' + ','.join(f'0x{value:x}' for value in values)]
+
+
+def validate(efi: Path, uefi_at: int | None = None) -> tuple[list[str], list[str]]:
+    """(errors, warnings) of an EFI folder: an error stops a boot, a warning does not. UEFI_AT: only of what the UEFI
+    alone needs (opencore uefi), its loader's payload at that address."""
     try:
         load(efi)
         config = read(efi / CONFIG)
@@ -506,25 +665,26 @@ def validate(efi: Path) -> tuple[list[str], list[str]]:
         return [str(error)], []
     schema_errors: list[str] = []
     check_schema(config, SCHEMA, '', schema_errors, [])
-    errors, warnings = check_config(config)
+    kernel = uefi_at is None
+    errors, warnings = check_config(config, kernel)
     if schema_errors:
         return errors, warnings                    # (the files cannot be told from a config of the wrong types)
-    more_errors, more_warnings = check_files(efi, with_failsafes(config, SCHEMA))
+    config = with_failsafes(config, SCHEMA)
+    if not kernel:
+        config['UEFI']['PayloadBase'] = uefi_at
+    more_errors, more_warnings = check_files(efi, config, kernel)
     return errors + more_errors, warnings + more_warnings
 
 
 def payload_clash(dtb: bytes, base: int, size: int = 0x04000000) -> str:
     """The name of a reserved region of the device tree(s) DTB that [BASE, BASE + SIZE) falls in, or ''."""
     from . import OcDeviceTreeLib as fdt, OcProfileLib
-    at = 0
-    while at + 40 <= len(dtb) and dtb[at:at + 4] == b'\xd0\x0d\xfe\xed':
-        total = int.from_bytes(dtb[at + 4:at + 8], 'big')
+    for tree in lk.trees_of(dtb):
         try:
-            root = fdt.parse_dtb(dtb[at:at + total])
+            root = fdt.parse_dtb(tree)
             for name, b, s in OcProfileLib.reserved(root, OcProfileLib.regs_by_path(root)):
                 if b < base + size and b + s > base:
                     return f'{name} ({b:#x}, {s:#x} bytes)'
         except fdt.TreeError:
             pass                                    # (a damaged tree: nothing said of its regions)
-        at += max(total, 40)
     return ''

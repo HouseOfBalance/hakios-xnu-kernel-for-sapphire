@@ -1,16 +1,20 @@
 """Which chip a phone has, and whose, from what Android and its device tree say.
 
-HackiOS boots on Qualcomm's chips (its kernel has their platform, its loader runs under their UEFI). MediaTek's are
-recognised and dumped so that their port can start: their phones boot LK, not UEFI, and the HackiOS kernel has no
-MediaTek platform yet (analyze.checklist says what is missing). Other makers' chips are named and turned away.
+Darwin boots on Qualcomm's chips (its kernel has their platform, its loader runs under their UEFI). MediaTek's are
+recognised and dumped so that their port can start: their phones boot LK (OcLkLib), and the Darwin kernel has no
+MediaTek platform yet (analyze.checklist says what is missing). Samsung's Exynos and Google's Tensor are read the same
+way, so that whoever has such a phone can test what is there and send its report: the phone is dumped, named and
+checked against what Darwin needs, and its EFI folder is a draft (the kernel has neither platform). Unisoc's and the
+rest are named and turned away.
 """
 from __future__ import annotations
 
 import re
 
 QUALCOMM, MEDIATEK = 'qualcomm', 'mediatek'
-SUPPORTED = (QUALCOMM,)                  # what HackiOS boots today
-RECOGNISED = (QUALCOMM, MEDIATEK)       # what OpenCore dumps and drafts a port for
+SUPPORTED = (QUALCOMM,)                  # what Darwin boots today
+TESTED = ('samsung', 'google')          # Exynos and Tensor: dumped and reported, for testers; Darwin does not boot them
+RECOGNISED = (QUALCOMM, MEDIATEK) + TESTED      # what OpenCore dumps and drafts a port for
 
 # ro.board.platform / the tree's compatible -> SoC (Qualcomm's platform codenames, as Android's and Linux's trees name them)
 PLATFORMS = {
@@ -37,8 +41,17 @@ NAMES = {
     'sm6125': 'Snapdragon 665', 'sm4350': 'Snapdragon 480',
     'sdm845': 'Snapdragon 845', 'sdm710': 'Snapdragon 710', 'sdm670': 'Snapdragon 670', 'sdm660': 'Snapdragon 660',
     'sdm636': 'Snapdragon 636', 'msm8998': 'Snapdragon 835', 'msm8996': 'Snapdragon 820/821',
+    # (from before ABL, with LK)
+    'msm8994': 'Snapdragon 810', 'msm8992': 'Snapdragon 808', 'msm8976': 'Snapdragon 652', 'msm8956': 'Snapdragon 650',
+    'msm8953': 'Snapdragon 625', 'msm8952': 'Snapdragon 617', 'msm8940': 'Snapdragon 435', 'msm8937': 'Snapdragon 430',
+    'msm8917': 'Snapdragon 425', 'msm8939': 'Snapdragon 615', 'msm8916': 'Snapdragon 410', 'sdm632': 'Snapdragon 632',
+    'sdm450': 'Snapdragon 450', 'sdm439': 'Snapdragon 439', 'sdm429': 'Snapdragon 429',
     'mt6893': 'Dimensity 1200', 'mt6895': 'Dimensity 8100', 'mt6983': 'Dimensity 9000', 'mt6789': 'Helio G99',
     'mt6785': 'Helio G90T', 'mt6833': 'Dimensity 700', 'mt6877': 'Dimensity 900',
+    # Google's Tensor (ro.board.platform) and Samsung's Exynos (the chip's own number, as Android names it)
+    'gs101': 'Google Tensor', 'gs201': 'Google Tensor G2', 'zuma': 'Google Tensor G3', 'zumapro': 'Google Tensor G4',
+    's5e9830': 'Exynos 990', 's5e9840': 'Exynos 2100', 's5e9925': 'Exynos 2200', 's5e9945': 'Exynos 2400',
+    'exynos990': 'Exynos 990', 'exynos2100': 'Exynos 2100', 'exynos2200': 'Exynos 2200', 'exynos2400': 'Exynos 2400',
 }
 QCOM_NAME = re.compile(r'^(sm|sdm|msm|qcm|qcs|apq|sc|sa)\d{3,4}')
 MTK_NAME = re.compile(r'^mt\d{4}')
@@ -78,13 +91,25 @@ def identify(props: dict[str, str], compatible: list[str], msm_id: int | None) -
     maker = vendor(props, compatible)
     if maker not in RECOGNISED:
         name = props.get('ro.soc.model') or props.get('ro.hardware') or 'unknown'
-        return None, f'a {maker or "unknown"} chip ({name}): not one HackiOS knows'
+        return None, f'a {maker or "unknown"} chip ({name}): not one Darwin knows'
+    if maker in TESTED:
+        # (no number to parse: the platform's own name, as the report and the package are named by it)
+        for key in ('ro.board.platform', 'ro.soc.model', 'ro.hardware.chipname', 'ro.hardware'):
+            value = re.sub(r'[^a-z0-9]', '', props.get(key, '').lower())
+            if value:
+                return value, key
+        return None, f'a {maker} chip whose name was not found'
     for key in ('ro.soc.model', 'ro.vendor.soc.model', 'ro.hardware.chipname'):
         soc = from_text(props.get(key, ''), maker)
         if soc:
             return soc, key
     if maker == QUALCOMM and msm_id in MSM_IDS:
         return MSM_IDS[msm_id], f'qcom,msm-id {msm_id}'
+    # (the tree names the chip; ro.board.platform what Android was built for, which chips share: an sm7325's is lahaina)
+    for entry in compatible if maker == QUALCOMM else ():
+        name = entry.split(',', 1)[-1].lower().split('-')[0]
+        if name in PLATFORMS:
+            return PLATFORMS[name], f'compatible {entry}'
     for key in ('ro.board.platform', 'ro.vendor.qti.soc_name', 'ro.hardware'):
         value = props.get(key, '').lower()
         if maker == QUALCOMM and value in PLATFORMS:
@@ -93,8 +118,6 @@ def identify(props: dict[str, str], compatible: list[str], msm_id: int | None) -
             return from_text(value, maker), key
     for entry in compatible:
         name = entry.split(',', 1)[-1].lower()
-        if maker == QUALCOMM and name in PLATFORMS:
-            return PLATFORMS[name], f'compatible {entry}'
         if from_text(name, maker):
             return from_text(name, maker), f'compatible {entry}'
     return None, f'a {maker} chip whose number was not found'

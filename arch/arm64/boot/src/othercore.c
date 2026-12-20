@@ -20,7 +20,7 @@
 /* each alone in a cache line: one core reads them with its caches off */
 static struct {
 	uint64_t entry, boot_args, probe_keys_pa, probe_slot_pa;
-} other_cpu_start __attribute__((aligned(64)));
+} other_cpu_start __attribute__((aligned(64), used)); /* also referenced by file-scope assembly */
 volatile uint64_t other_cpu_stage __attribute__((aligned(64)));  /* 1: that core has reached other_cpu_entry */
 volatile uint64_t other_cpu_done __attribute__((aligned(64)));   /* 1: the kernel is back (other_cpu_return_stub) */
 uint64_t psci_by_hvc __attribute__((aligned(64)));
@@ -76,6 +76,7 @@ __asm__ (
         "  movk x15, #0x809a, lsl #16\n"
         "  movk x15, #0x0004, lsl #32\n"       /* the TCR the kernel's first core was given */
         "  msr tcr_el1, x15\n"
+#ifndef SAPPHIRE_PROBE
         "  adrp x11, other_cpu_start\n"
         "  add  x11, x11, :lo12:other_cpu_start\n"
         "  ldr x11, [x11, #16]\n"               /* probe_keys_pa: physical pac_std_keys */
@@ -109,6 +110,7 @@ __asm__ (
         "  mov x17, x14\n  pacib x17, x15\n  str x17, [x16, #48]\n"
         "  movz x17, #0x5ec0\n  str x17, [x16, #56]\n"
         "  dsb sy\n"
+#endif
         /* one call into the firmware (PSCI_VERSION) with the keys in place: the hypervisor takes the
          * core's registers as they are now, keys included, instead of what it held from CPU_ON */
         "3: mov x20, x0\n"
@@ -166,6 +168,7 @@ __asm__ (
         "  movk x15, #0x809a, lsl #16\n"
         "  movk x15, #0x0004, lsl #32\n"       /* x15 = 0x00000004809a3514 = loader's final TCR */
         "  msr tcr_el1, x15\n"
+#ifndef SAPPHIRE_PROBE
         /* no keys (a kernel without __pac_keys, a core without pointer authentication, whose key
          * registers do not exist): nothing to put in place */
         "  cbz x11, 1f\n"
@@ -175,6 +178,7 @@ __asm__ (
         "  ldp x12, x13, [x11, #48]\n  msr APDBKeyLo_EL1, x12\n  msr APDBKeyHi_EL1, x13\n"
         "  ldp x12, x13, [x11, #64]\n  msr APGAKeyLo_EL1, x12\n  msr APGAKeyHi_EL1, x13\n"
         "  isb\n"
+#endif
         "1: dsb sy\n"
         "  adrp x9, other_cpu_stage\n"
         "  add  x9, x9, :lo12:other_cpu_stage\n"
@@ -207,8 +211,10 @@ __asm__ (
         ".globl other_cpu_return_stub\n"
         "other_cpu_return_stub:\n"              /* x0..x7 as for loader_return_stub */
         "  msr daifset, #0xf\n"
+#ifndef SAPPHIRE_PROBE
         "  .inst 0xd500409f\n"                  /* msr PAN, #0 */
         "  .inst 0xd500407f\n"                  /* msr UAO, #0 */
+#endif
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"

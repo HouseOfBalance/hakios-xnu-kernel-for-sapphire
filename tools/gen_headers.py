@@ -151,6 +151,12 @@ def main(argv=None):
         return 2
     for warning in warnings:
         print(f'gen_headers: kconfig: {warning}', file=sys.stderr)
+    if any(path.stem == 'sapphire' for path in paths):
+        blocked = ('QCOM_UFS', 'ADRENO_A6XX', 'IOKIT_GPU', 'IOKIT_MEDIA')
+        if (not values.get('SAPPHIRE_RAM_ONLY') or any(values.get(k) for k in blocked)
+                or not values.get('IOKIT_FRAMEBUFFER')):
+            print('gen_headers: incompatible Sapphire storage or graphics policy', file=sys.stderr)
+            return 2
     written = write(out / 'kconfig.h', kconfig.header(configuration, values, paths))
     print(f'gen_headers: {out}/kconfig.h: {sum(values.values())} of {len(values)} symbols on '
           f'({", ".join(p.stem for p in paths) or "every default"}){"" if written else ", as it was"}')

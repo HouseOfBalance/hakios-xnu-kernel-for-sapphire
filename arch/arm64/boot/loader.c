@@ -40,24 +40,46 @@
 #include "src/ufs_block.c"        /* ufs=2: the kernel reads the phone's storage through the loader: the page's place, the controller, the firmware's tables */
 #include "src/own_partition.c"    /* the one partition a write may reach: is this it? */
 #include "src/partition_named.c"  /* a partition of the phone's storage, by its name */
+#include "src/boot_once.c"        /* "boot once": the boot partition put back as it was, before anything else */
+#include "src/recovery_note.c"    /* Darwin in recovery's place: the "start recovery" note in misc cleared */
 #include "src/dsu_extents.c"      /* where the DSU image lies in userdata: Android's lp_metadata, read */
 #include "src/dsu_place.c"        /* the DSU image found on the phone, and read through its extents */
+#include "src/volume.h"           /* Android's file systems, read only: what a volume is, what is read through it */
+#include "src/lz4.c"              /* LZ4's block format, for EROFS */
+#include "src/super.c"            /* Android's dynamic partitions */
+#include "src/slot.c"             /* which slot the phone runs */
+#include "src/ext4.c"             /* ext2, ext3 and ext4 */
+#include "src/erofs.c"            /* EROFS */
+#include "src/fsfat.c"            /* FAT12, FAT16 and FAT32 */
+#include "src/exfat.c"            /* exFAT */
+#include "src/volume.c"           /* one door to all of them */
+#include "src/fwread.c"           /* the phone's own firmware, read from its partitions for the kernel's drivers */
 #include "src/ufs_service.c"      /* ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered */
 #include "src/charger_start.c"    /* the firmware's charger protocols found, the first reading (charger.c reads) */
+#ifdef SAPPHIRE_XNU
+#ifndef SAPPHIRE_PROBE
+#error SAPPHIRE_XNU requires the storage-free probe
+#endif
+static void probe_timeout(void);
+#endif
 #include "src/othercore_start.c"  /* the kernel on another core: started through the firmware's power interface, watched */
 #include "src/watchdog.c"         /* the hypervisor's watchdog */
 #include "src/exception.c"        /* a fault of the loader into the log instead of onto the screen */
 #include "src/payload.c"          /* the payload: kernel, images and boot arguments, found and taken apart */
+#include "src/board_given.c"      /* the board OpenCore put into the payload, and which machine this is */
 #include "src/nvram.c"            /* the NVRAM image the kernel is given */
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
+#include "src/picker.c"           /* what to start, chosen with the phone's keys */
+#include "src/spill.c"            /* the end of the system's image in RAM the kernel has no use for */
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
+#include "src/adb.c"              /* the UEFI alone, with no kernel: it answers adb */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
 efi_status EFIAPI
@@ -72,11 +94,22 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	console_banner();
-	print("XNULOADER v3  |  UEFI recovery\n");
-	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
+	note("XNULOADER v3  |  UEFI recovery\n");
+	note("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+	/* first of all: whatever goes wrong below, the next restart finds the boot partition as it was */
+#ifdef SAPPHIRE_PROBE
+	storage_left_alone = 1;
+	print("SAPPHIRE RAM only, storage disabled\n");
+	for (int i = 0; i < platform_sapphire.cores; ++i) {
+		uint64_t id = core_affinity(&platform_sapphire, i);
+		if (core_index(&platform_sapphire, id) != i) probe_reset();
+		print("SAPPHIRE core %d affinity %x\n", (uint64_t)i, id);
+	}
+#else
+	boot_once_restore();
+#endif
 
-	PLAT = &platform_qemu_virt;
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
@@ -85,24 +118,80 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
-			if (platforms[i]->fb_base == SCREEN.base)
-				PLAT = platforms[i];
+		firmware_fb_base = SCREEN.base;
+	}
+
+	/* The payload first: it may say which phone this is (board_given.c). */
+	int have_payload = parse_payload(&pi, 0);
+#ifdef SAPPHIRE_PROBE
+#ifdef SAPPHIRE_XNU
+	probe_started = READ_SYSREG(CNTVCT_EL0);
+#ifdef SAPPHIRE_VM
+#ifdef SAPPHIRE_VM_SPLIT
+	/* virt GICv3 places vCPU 16 at affinity 0x100. Leave vCPUs 4..15 off.
+	 * Use QEMU's HVC, timer and MMIO map with the board's logical core order.
+	 * Frame 19 must be reachable, even though XNU sees only seven cores. */
+	static struct platform split;
+	split = platform_qemu_virt;
+	split.explicit_ids = 1;
+	split.cores = platform_sapphire.cores;
+	split.small_cores = platform_sapphire.small_cores;
+	for (int i = 0; i < split.cores; ++i) split.mpidrs[i] = platform_sapphire.mpidrs[i];
+	split.gic_redist_size = 20 * 0x20000;
+	PLAT = &split;
+#else
+	PLAT = &platform_qemu_virt;
+#endif
+	if (have_payload && pi.kernel != NULL) {
+		ramfb_phone_screen();
+		run_kernel(1, 0);
+		for (;;) {
+			probe_timeout();
+		}
+	}
+#else
+	PLAT = &platform_sapphire;
+	if (have_payload && pi.kernel && duet_table() && firmware_fb_base == PLAT->fb_base &&
+	    READ_SYSREG(CNTFRQ_EL0) == 19200000 && usb_start(1)) {
+		adb_to_start = 1;
+		adb_loop();
+	}
+#endif
+#else
+	PLAT = &platform_sapphire;
+	if (have_payload && pi.kernel == NULL && duet_table() && firmware_fb_base == PLAT->fb_base) {
+		print("sapphire UEFI probe: USB diagnostics only, no storage, 90s timeout\n");
+		probe_started = READ_SYSREG(CNTVCT_EL0);
+		if (usb_start(1)) {
+			adb_loop();
+		}
+	}
+#endif
+	probe_reset();
+	return 0;
+#else
+	if (have_payload && boot_args_have(pi.cmdline, "dualboot=1")) {
+		recovery_note_clear();
+	}
+	platform_choose(&pi, firmware_fb_base);
+	if (GOP != NULL) {
 		/* Only QEMU maps fw_cfg at 0x09020000. A real phone with an
 		 * unrecognized GOP base still has a usable firmware framebuffer;
 		 * don't probe QEMU MMIO just because no board profile matched. */
-		if (PLAT == &platform_qemu_virt && SCREEN.base == platform_qemu_virt.fb_base)
+		if (on_qemu() && SCREEN.base == platform_qemu_virt.fb_base)
 			ramfb_phone_screen();
-		else if (PLAT == &platform_qemu_virt)
-			print("display: unknown framebuffer; keeping the firmware mode\n");
-		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+		else if (on_qemu())
+			note("display: unknown framebuffer; keeping the firmware mode\n");
+		note("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
-	print("platform %s\n", PLAT->name);
+	note("platform %s%s\n", PLAT->name, PLAT == &platform_given ? " (from OpenCore's boot data)" : "");
 
 	install_exception_hook();
 	wdt_arm();
+	if (have_payload) {
+		picker(pi.cmdline);
+	}
 
-	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
@@ -110,11 +199,37 @@ efi_main(efi_handle image, efi_system_table *st)
 	if (!have_payload) {
 		print("no XNUP payload; entering USB recovery\n");
 	}
-	if ((!have_payload || pi.usb_mode) && usb_start()) {
+	/* OpenDuet, with no kernel in the image: the UEFI itself is what is there, and it answers adb (adb.c) */
+	if (have_payload && pi.kernel == NULL && duet_table() != NULL) {
+		adb_status(ADB_STARTING);
+		fb_can_adb = 1;
+		/* adb, fastboot when "adb shell fastboot" asks for it, and adb again on "fastboot oem adb" */
+		while (usb_start(1)) {
+			adb_loop();             /* (it comes back when fastboot is asked for) */
+			if (!usb_start(0)) {
+				break;
+			}
+			usb_command_loop();     /* (it comes back on "oem adb") */
+			BS->stall(100000);      /* (the OKAY on its way before the port goes) */
+			USB->stop();
+			usb_connected = 0;
+		}
+		adb_status(ADB_NONE);
+	} else if ((!have_payload || pi.usb_mode) && usb_start(0)) {
 		flush_log();
 		usb_command_loop();
 	}
-	if (!have_payload) {
+	/* (nor is an image without a kernel, OpenCore's UEFI alone: where there is no USB either, what the loader says stays
+	 * on the screen. A reset would take it off before anyone has read it) */
+	if (!have_payload || pi.kernel == NULL) {
+		if (have_payload) {
+			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_WHITE, EFI_TEXT_BLACK));
+			print("\nThe UEFI and the loader are running.\n");
+			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
+			print("There is no kernel in this image.\n\n");
+			print("To leave, hold the power key\n(with volume down on some devices).\n\n");
+		}
+		console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_DARKGRAY, EFI_TEXT_BLACK));
 		print("USB recovery unavailable; holding in loader\n");
 		flush_log();
 		for (;;) {
@@ -129,4 +244,5 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	reboot();
 	return 0;
+#endif
 }

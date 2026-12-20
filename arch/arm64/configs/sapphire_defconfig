@@ -1,0 +1,8 @@
+# Khaje hardware topology. CPU 0 stays with the resident loader.
+-v
+console_screen=1
+console_scale=2
+ufs=0
+gpu=0
+thermal=0
+cpus=7

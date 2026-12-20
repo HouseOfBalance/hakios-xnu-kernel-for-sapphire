@@ -76,7 +76,7 @@ ramfb_phone_screen(void)
 	dma.address = __builtin_bswap64((uint64_t)(uintptr_t)&cfg);
 	*(volatile uint64_t *)(FW_CFG_BASE + 16) = __builtin_bswap64((uint64_t)(uintptr_t)&dma);
 	if (dma.control != 0) {
-		/* DARWIN_TREE: this is the value we wrote ourselves; nothing writes back into it, so it
+		/* DARWIN: this is the value we wrote ourselves; nothing writes back into it, so it
 		 * says nothing about whether the request worked. QEMU's ramfb refuses a mode taller
 		 * than 2048 (VBE_DISPI_MAX_YRES), and the mode it takes is the one in the panel. */
 		print("ramfb: control %x after the request (the mode is taken as it stands)\n",

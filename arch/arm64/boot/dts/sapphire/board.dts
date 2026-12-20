@@ -1,0 +1,21 @@
+/dts-v1/;
+
+// Khaje. Describe all affinities. No board drivers or writable storage.
+/ {
+	name = "sapphire";
+	description = "Xiaomi Redmi Note 13 4G";
+	soc = "sm6225";
+	features = <>;
+
+	backlight {
+		type = "soft";
+	};
+	loader {
+		fb-base = <0x5c000000>; // cont_splash_region, 15 MiB
+	};
+	boot {
+		fastboot-product = "sapphire";
+		cpus = <8>;
+		bootargs = "-v", "ufs=0", "thermal=0", "gpu=0";
+	};
+};

@@ -1,5 +1,6 @@
 /* tools/qemu-init: IOKit's registry, asked as Darwin's IOKit.framework asks it, in MIG messages: ioreg */
 #include "init.h"
+#include "../../graphics/arcturus/include/arcturus-engine/surface_write.h"
 
 /* osfmk/kern/syscall_sw.c: Mach's traps */
 #define TRAP_port_deallocate    -18
@@ -311,6 +312,7 @@ command_ioprop(int argc, char **argv)
 /* MiniIOMobileFramebuffer's and MiniIOSurface's selectors (drivers/iokit) */
 #define FB_SWAP_BEGIN           4
 #define FB_SWAP_END             5
+#define FB_SWAP_WAIT            6
 #define FB_DISPLAY_SIZE         8
 #define SURFACE_CREATE          0
 #define SWAP_SIZE               0x46c   /* the swap request: its ID at 0x50, then layer 0's surface, source, flag and place */
@@ -456,6 +458,216 @@ paint(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes)
 	}
 }
 
+#define SURFACE_LOOKUP 4
+#define IO_BAD_ARGUMENT 0xe00002c2u
+#define IO_NOT_FOUND 0xe00002f0u
+
+/* The creating task is the only holder. Let task exit close its user client. */
+static uint32_t
+child_surface(void)
+{
+	union message message;
+	long code;
+	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
+	uint32_t main = call_for_port(host, MIG_host_get_io_main, &message, sizeof(struct header), &code);
+	uint32_t port = main ? open_service(service_of_class(main, "IOCoreSurfaceRoot")) : 0;
+	static const char props[] = "<dict><key>IOSurfaceWidth</key><integer>16</integer>"
+	    "<key>IOSurfaceHeight</key><integer>16</integer>"
+	    "<key>IOSurfaceBytesPerElement</key><integer>4</integer></dict>";
+	uint8_t result[0x200];
+	if (!port || connect_method(port, SURFACE_CREATE, NULL, 0, props, sizeof(props),
+	    NULL, 0, result, sizeof(result))) return 0;
+	uint64_t base, sid = 0;
+	copy_bytes(&base, result, 8);
+	copy_bytes(&sid, result + 0x18, 4);
+	if (!base || !sid) return 0;
+	*(volatile uint32_t *)base = 0x13572468;
+	if (connect_method(port, SURFACE_LOOKUP, &sid, 1, NULL, 0, NULL, 0, result, sizeof(result))) return 0;
+	copy_bytes(&base, result, 8);
+	return base && *(volatile uint32_t *)base == 0x13572468 ? (uint32_t)sid : 0;
+}
+
+static int
+surface_lifetime(uint32_t port)
+{
+	static const char oversize[] = "<dict><key>IOSurfaceWidth</key><integer>16</integer>"
+	    "<key>IOSurfaceHeight</key><integer>16</integer>"
+	    "<key>IOSurfaceBytesPerElement</key><integer>4</integer>"
+	    "<key>IOSurfaceAllocSize</key><integer>536870913</integer></dict>";
+	uint8_t result[0x200];
+	long rc = connect_method(port, SURFACE_CREATE, NULL, 0, oversize, sizeof(oversize),
+	    NULL, 0, result, sizeof(result));
+	if ((uint32_t)rc != IO_BAD_ARGUMENT) return 0;
+	int ends[2], child, status = 0;
+	if (syscall_pipe(ends)) return 0;
+	long pid = syscall_fork(&child);
+	if (child) {
+		reply_port = 0; /* no inherited Mach reply right */
+		uint32_t sid = child_surface();
+		long n = syscall6(SYS_write, ends[1], (long)&sid, sizeof(sid), 0, 0, 0);
+		syscall6(SYS_exit, n == sizeof(sid) && sid ? 0 : 1, 0, 0, 0, 0, 0);
+		__builtin_unreachable();
+	}
+	syscall6(SYS_close, ends[1], 0, 0, 0, 0, 0);
+	uint64_t sid = 0;
+	long n = syscall6(SYS_read, ends[0], (long)&sid, 4, 0, 0, 0);
+	syscall6(SYS_close, ends[0], 0, 0, 0, 0, 0);
+	if (pid < 0 || syscall6(7 /* wait4 */, pid, (long)&status, 0, 0, 0, 0) != pid ||
+	    status || n != 4 || !sid) return 0;
+	sleep_us(100000); /* let IOKit drain deferred closes before the one lookup */
+	rc = connect_method(port, SURFACE_LOOKUP, &sid, 1, NULL, 0, NULL, 0, result, sizeof(result));
+	say("IOSurface exited owner sid="); say_number(sid);
+	say(" lookup="); say_number((uint32_t)rc); say("\n");
+	return (uint32_t)rc == IO_NOT_FOUND;
+}
+
+/* Stamp 16x16 pixels via a bounded surface-relative PM4 packet per row. */
+static int
+surface_stamp(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes)
+{
+	if (!pixels || width < 80 || height < 80 || width > 4096 || height > 4096 ||
+		row_bytes != width * 4) return 0;
+	unsigned words[19] = { arc_write_header(16), 0, 0 };
+	for (unsigned i = 0; i < 16; i++) words[i + 3] = i < 8 ? 0xff18e1b5 : 0xffee3366;
+	unsigned capacity = width * height;
+	unsigned last = pixels[capacity - 1];
+	words[1] = (capacity - 1) * 4;
+	if (arc_surface_write(pixels, capacity, words, 19) || pixels[capacity - 1] != last) return 0;
+	words[1] = 0;
+	words[0] ^= 0x8000;
+	if (arc_surface_write(pixels, capacity, words, 19)) return 0;
+	words[0] ^= 0x8000;
+	for (unsigned y = 64; y < 80; y++) {
+		words[1] = (y * width + 64) * 4;
+		if (!arc_surface_write(pixels, capacity, words, 19)) return 0;
+		for (unsigned i = 0; i < 16; i++)
+			if (pixels[y * width + 64 + i] != words[i + 3]) return 0;
+	}
+	return 1;
+}
+
+static int
+surface_blit(uint32_t *pixels, uint32_t width, uint32_t height)
+{
+	if (width < 177 || height < 113) return 0;
+	unsigned batch[31] = { arc_write_header(16) };
+	for (unsigned i = 0; i < 16; i++) batch[3+i] = 0xff0040c0u | ((i * 16) << 16);
+	batch[19] = batch[25] = ARC_COPY_HEADER;
+	batch[20] = batch[26] = 16;
+	for (unsigned y = 96; y < 112; y++) {
+		unsigned at = y * width + 128;
+		batch[1] = batch[21] = at * 4;
+		batch[23] = batch[27] = (at + 16) * 4;
+		/* A bad third packet must leave both earlier destinations intact. */
+		unsigned before[32];
+		copy_bytes(before, pixels + at, sizeof(before));
+		batch[29] = width * height * 4;
+		if (arc_surface_batch(pixels, width * height, batch, 31)) return 0;
+		for (unsigned x = 0; x < 32; x++) if (pixels[at+x] != before[x]) return 0;
+		batch[29] = (at + 32) * 4;
+		if (!arc_surface_batch(pixels, width * height, batch, 31)) return 0;
+		for (unsigned x = 0; x < 48; x++) if (pixels[at+x] != batch[3+(x%16)]) return 0;
+	}
+	return 1;
+}
+
+#ifdef SAPPHIRE_QMP_TEST
+#include "../../include/board/input.h"
+#include "../../drivers/board/sapphire_touch.h"
+extern int sapphire_geni_test(void);
+
+/* The host uses QMP to feed a virtual tablet. Read the real Darwin event queue.
+ * The two test locations are well inside the display, away from its frame. */
+static int
+touch_test(uint32_t *pixels, unsigned width, unsigned height)
+{
+	uint32_t x, y;
+	if (!sapphire_touch_point(9, 17279, 38399, &x, &y) || x != 65535 || y != 65535 ||
+	    sapphire_touch_point(10, 0, 0, &x, &y) || sapphire_touch_point(0, 17280, 1, &x, &y) ||
+	    sapphire_touch_point(0, 0, 38400, &x, &y) || x != 65535 || y != 65535) return 0;
+	char board[64];
+	if (!sysctl_string("hw.board.name", board, sizeof(board)) || !same(board, "qemu-virt")) return 0;
+	long fd = syscall6(SYS_open, (long)DARWIN_TOUCH_DEVICE, 0, 0, 0, 0, 0);
+	if (fd < 0) return 0;
+	struct darwin_touch event = {0};
+	int ok = syscall6(SYS_read, fd, (long)&event, sizeof(event)-1, 0, 0, 0) == -22;
+	uint64_t last = 0;
+	int fifo = sapphire_geni_test();
+	if (fifo) {
+		say("FAIL GENI FIFO line "); say_number(fifo); say("\n");
+		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+		return 0;
+	}
+	say("PASS GENI SE2 FIFO ID 5452 NACK 61/62 cancel restore\n");
+	const char *fts = "kern.darwin.sapphire_fts";
+	uint32_t events = 0;
+	size_t size = sizeof(events);
+	static const unsigned want[][4] = {
+		{1,2,0,0}, {1,9,65535,65535}, {3,9,65535,65535},
+		{2,2,32788,32787}, {3,2,32788,32787},
+		{1,5,65535,65535}, {3,5,65535,65535}
+	};
+	if (syscall6(SYS_sysctlbyname, (long)fts, (long)length(fts), (long)&events,
+	    (long)&size, 0, 0) < 0 || events != 7 || size != sizeof(events)) ok = 0;
+	for (unsigned i = 0; ok && i < events; ++i) {
+		if (syscall6(SYS_read, fd, (long)&event, sizeof(event), 0, 0, 0) != sizeof(event) ||
+		    event.type != want[i][0] || event.finger != want[i][1] || !event.time ||
+		    event.time < last || event.x != want[i][2] || event.y != want[i][3]) {
+			ok = 0;
+			break;
+		}
+		last = event.time;
+		say("FTS event "); say_number(event.type); say(" "); say_number(event.finger);
+		say(" "); say_number(event.x); say(" "); say_number(event.y); say("\n");
+		if (event.type == DARWIN_TOUCH_MOVE) {
+			unsigned cx = event.x * (width - 1) / 65535;
+			unsigned cy = event.y * (height - 1) / 65535;
+			for (unsigned row = cy - 8; row < cy + 8; ++row)
+				for (unsigned col = cx - 8; col < cx + 8; ++col)
+					pixels[row * width + col] = 0xff4ecbb0;
+		}
+	}
+	if (!ok) {
+		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+		return 0;
+	}
+	say("PASS FT3519T I2C RAM 2 slots fractional release short-read stop 7 events\n");
+	say("QMP TOUCH READY\n");
+	for (unsigned i = 0; ok && i < 3; i++) {
+		if (syscall6(SYS_read, fd, (long)&event, sizeof(event), 0, 0, 0) != sizeof(event)) {
+			ok = 0;
+			break;
+		}
+		say("SAMPLE "); say_number(event.type); say(" "); say_number(event.x);
+		say(" "); say_number(event.y); say("\n");
+		unsigned want_x = i ? 39321 : 13107, want_y = i ? 36044 : 19661;
+		if (event.type != i+1 || event.finger || event.time <= last ||
+		    event.x < want_x-5 || event.x > want_x+5 || event.y < want_y-5 || event.y > want_y+5) {
+			ok = 0;
+			break;
+		}
+		last = event.time;
+		/* Requantize through the archived panel's range. The tablet already
+		 * reports normalized positions, not physical I2C frames. */
+		if (!sapphire_touch_point(event.finger, (event.x * 17279u + 32767) / 65535,
+		    (event.y * 38399u + 32767) / 65535, &x, &y)) {
+			ok = 0;
+			break;
+		}
+		unsigned cx = x * (width - 1) / 65535, cy = y * (height - 1) / 65535;
+		if (cx < 8 || cy < 8 || cx + 8 > width || cy + 8 > height) {
+			ok = 0;
+			break;
+		}
+		for (unsigned row = cy-8; row < cy+8; row++) {
+			for (unsigned col = cx-8; col < cx+8; col++)
+				pixels[row * width + col] = i ? 0xff9f42ef : 0xffedc329;
+		}
+	}
+	return syscall6(SYS_close, fd, 0, 0, 0, 0, 0) == 0 && ok;
+}
+#endif
+
 void
 command_draw(int argc, char **argv)
 {
@@ -475,6 +687,8 @@ command_draw(int argc, char **argv)
 		say(fb == 0 ? "draw: no framebuffer to open\n" : "draw: no IOCoreSurfaceRoot to open\n");
 		return;
 	}
+	say(surface_lifetime(surfaces) ? "PASS IOSurface oversize denied owner lookup exit cleanup\n" :
+	    "FAIL IOSurface lifetime\n");
 	if (connect_method(fb, FB_DISPLAY_SIZE, NULL, 0, NULL, 0, size, 2, NULL, 0) != 0 || size[0] == 0 || size[1] == 0) {
 		say("draw: the framebuffer will not say its size\n");
 		return;
@@ -500,7 +714,47 @@ command_draw(int argc, char **argv)
 	copy_bytes(&base, result, 8);
 	copy_bytes(&sid, result + 0x18, 4);
 	copy_bytes(&row_bytes, result + 0x28, 4);
+	if (!base || !sid || width != size[0] || height != size[1] ||
+	    width > 4096 || height > 4096 || row_bytes != width * 4) {
+		say("FAIL IOSurface layout\n");
+		return;
+	}
 	paint((uint32_t *)base, width, height, row_bytes);
+	if (!surface_stamp((uint32_t *)base, width, height, row_bytes)) {
+		say("FAIL ARCTURUS IOSurface\n");
+		return;
+	}
+	say("PASS ARCTURUS IOSurface PM4 CPU 16x16 bounds parity\n");
+	if (!surface_blit((uint32_t *)base, width, height)) {
+		say("FAIL GPU batch\n");
+		return;
+	}
+	say("PASS GPU PM4 write-copy-copy 16 rejected tails 768 pixels\n");
+#ifdef SAPPHIRE_QMP_TEST
+	const char *gpu_name = "kern.darwin.sapphire_a610";
+	uint32_t stripe[16];
+	size_t bytes = sizeof(stripe);
+	if (width < 208 || height < 144 || row_bytes != width * 4 ||
+	    syscall6(SYS_sysctlbyname, (long)gpu_name, (long)length(gpu_name),
+	    (long)stripe, (long)&bytes, 0, 0) < 0 || bytes != sizeof(stripe)) {
+		say("FAIL A610 kernel transport\n");
+		return;
+	}
+	for (unsigned x = 0; x < 16; ++x) {
+		if (stripe[x] != 0xff20d000u + x * 13) {
+			say("FAIL A610 pixel\n");
+			return;
+		}
+		for (unsigned y = 128; y < 144; ++y)
+			((uint32_t *)base)[y * width + x + 192] = stripe[x];
+	}
+	say("PASS A610 CP RAM wrap fence timeout fault rebind IOSurface\n");
+	if (!touch_test((uint32_t *)base, width, height)) {
+		say("FAIL TOUCH queue\n");
+		return;
+	}
+	say("PASS TOUCH virtio down move up and N7 axes\n");
+#endif
 	/* a swap with the surface as its one layer, the whole of it on the whole screen */
 	static uint8_t swap[SWAP_SIZE];
 	int32_t rect[4] = { 0, 0, (int32_t)width, (int32_t)height };
@@ -520,11 +774,21 @@ command_draw(int argc, char **argv)
 		say("draw: the swap was not taken\n");
 		return;
 	}
+	if (connect_method(fb, FB_SWAP_WAIT, &swap_id, 1, NULL, 0, NULL, 0, NULL, 0) != 0) {
+		say("draw: swap wait failed\n");
+		return;
+	}
 	char line[160];
 	at = append_number(line, append(line, 0, sizeof(line), "draw: a picture of "), sizeof(line), width);
 	at = append_number(line, append(line, at, sizeof(line), " x "), sizeof(line), height);
 	at = append_number(line, append(line, at, sizeof(line), " on the screen: surface "), sizeof(line), sid);
 	at = append_number(line, append(line, at, sizeof(line), ", swap "), sizeof(line), id);
+	append(line, at, sizeof(line), "\n");
+	say(line);
+	at = append_number(line, append(line, 0, sizeof(line), "PASS IOKIT FB "), sizeof(line), width);
+	at = append_number(line, append(line, at, sizeof(line), "x"), sizeof(line), height);
+	at = append_number(line, append(line, at, sizeof(line), " surface="), sizeof(line), sid);
+	at = append_number(line, append(line, at, sizeof(line), " swap="), sizeof(line), id);
 	append(line, at, sizeof(line), "\n");
 	say(line);
 }

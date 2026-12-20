@@ -74,6 +74,7 @@ block_gpt_fallback(efi_block_io *bio, uint64_t unit, uint8_t lun)
 		if (p->start_lba > p->end_lba || p->end_lba > bio->media->last_block) continue;
 		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 		ufs_name(p, bp->name, sizeof(bp->name));
+		block_darwin_alias(bp->name);
 		bp->block_size = (uint32_t)bs;
 		bp->blocks = p->end_lba - p->start_lba + 1;
 		bp->start_lba = p->start_lba;
@@ -155,6 +156,7 @@ block_start(void)
 			continue;
 		}
 		ufs_name(info, bp->name, sizeof(bp->name));
+		block_darwin_alias(bp->name);
 		bp->block_size = bio->media->block_size;
 		bp->blocks = bio->media->last_block + 1;
 		bp->start_lba = info->start_lba;
@@ -183,6 +185,10 @@ block_start(void)
 		}
 	}
 	partitions_done:
+	if (block_darwin_part[0] != '\0') {
+		print("ufs: darwin_part=%s: %d partition(s) handed on as darwin\n", (const char *)block_darwin_part,
+		    (uint64_t)block_darwin_renamed);
+	}
 	for (uint64_t u = 0; u < nunits; u++) {
 		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 		char *n = bp->name;

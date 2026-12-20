@@ -55,11 +55,18 @@ def descriptors(vbmeta: bytes) -> list[tuple[int, bytes]]:
 def read_footer(partition: bytes) -> dict | None:
     """What the phone's own boot partition (all of it) carries in its AVB footer: its size, properties and kernel
     command lines. None when it has no footer."""
-    if len(partition) < FOOTER.size or partition[-FOOTER.size:][:4] != b'AVBf':
+    if len(partition) < FOOTER.size:
         return None
-    _, _, _, original, offset, size = FOOTER.unpack(partition[-FOOTER.size:])
-    vbmeta = partition[offset:offset + size]
-    found = {'partition_size': len(partition), 'image_size': original, 'properties': {}, 'kernel_cmdline': []}
+    return footer_of(partition[-FOOTER.size:], len(partition), lambda at, size: partition[at:at + size])
+
+
+def footer_of(last: bytes, partition_size: int, read) -> dict | None:
+    """The same from the partition's last 64 bytes (LAST) and a way to read the vbmeta struct: READ(offset, size)."""
+    if last[:4] != b'AVBf':
+        return None
+    _, _, _, original, offset, size = FOOTER.unpack(last)
+    vbmeta = read(offset, size)
+    found = {'partition_size': partition_size, 'image_size': original, 'properties': {}, 'kernel_cmdline': []}
     for tag, body in descriptors(vbmeta):
         if tag == PROPERTY:
             key_len, value_len = struct.unpack_from('>QQ', body, 16)
@@ -70,6 +77,22 @@ def read_footer(partition: bytes) -> dict | None:
             flags, length = struct.unpack_from('>II', body, 16)
             found['kernel_cmdline'].append(body[24:24 + length].decode(errors='replace'))
     return found
+
+
+def sealed(image: bytes, partition: bytes, name: str = 'boot') -> bytes:
+    """IMAGE made to look like what PARTITION (the phone's own boot partition, all of it) holds: with the AVB footer a
+    bootloader that looks for one wants (without it "fastboot boot" answers "Not Found" and does not start the image).
+    The footer is made again for the image when the partition's own can be read, else the partition's last bytes are
+    kept as they are (a footer left by an older image still counts). Without a footer there, IMAGE as it is."""
+    if len(partition) < FOOTER.size or partition[-FOOTER.size:][:4] != b'AVBf' or len(image) >= len(partition):
+        return image
+    try:
+        found = read_footer(partition)
+    except (AvbError, struct.error):
+        found = None
+    if found:
+        return hash_footer(image, found['partition_size'], found['properties'], found['kernel_cmdline'], name)
+    return image + partition[len(image):]
 
 
 def _descriptor(tag: int, body: bytes) -> bytes:

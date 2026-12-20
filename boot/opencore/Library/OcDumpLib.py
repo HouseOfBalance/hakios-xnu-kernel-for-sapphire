@@ -8,7 +8,7 @@ memory map, the partitions' sizes, and the boot image's header and device trees.
   DUMP/display.json       the panel's size and density as Android reports them
   DUMP/partitions.json    the partitions by name: their block device and size
   DUMP/dtb/android.dtb    the phone's device tree (scrubbed), from /sys/firmware/fdt (root) or /proc/device-tree
-  DUMP/boot/header.bin    the first 4 KiB of the active boot partition (root)
+  DUMP/boot/header.bin    the first 4 KiB of the active boot partition (root); of a MediaTek's, its kernel's header too
   DUMP/boot/avb.json      its AVB footer: the partition's size, its properties and kernel command lines (root)
   DUMP/dtb/stock.dtb      the device trees of the stock boot image (root): what ABL picks the phone's from
   DUMP/bootloader/lk.img  MediaTek's stock LK (root)
@@ -28,7 +28,7 @@ import tarfile
 from pathlib import Path
 
 from . import __version__
-from . import OcAvbLib as avb, OcBootImageLib as bootimg, OcDeviceTreeLib as fdt, OcSocLib as socs
+from . import OcAvbLib as avb, OcBootImageLib as bootimg, OcDeviceTreeLib as fdt, OcLkLib as lk, OcSocLib as socs, OcUsbLib
 from .OcAdbLib import Device, DeviceError
 
 PRIVATE_KEYS = re.compile(r'serial|imei|meid|iccid|imsi|wifimac|wifi\.mac|btmac|bt\.mac|macaddr|bdaddr|cpuid|uuid|'
@@ -114,10 +114,28 @@ class Dump:
         match = re.search(r'Physical size: (\d+)x(\d+)', size)
         if match:
             found['width'], found['height'] = int(match.group(1)), int(match.group(2))
+        else:
+            # (a recovery has no "wm": the panel's mode as the kernel lists it. Not the framebuffer's virtual size, which
+            # is two or three screens high)
+            modes = self.device.shell('cat /sys/class/drm/card*-DSI-*/modes /sys/class/graphics/fb0/modes 2>/dev/null')
+            match = re.search(r'(?<!\d)(\d{3,4})x(\d{3,4})(?!\d)', modes)
+            # (a framebuffer with no list of modes, MediaTek's: asked of the kernel on the phone itself, or what the recovery
+            # wrote of it: "framebuffer: 0 (1080 x 2340)")
+            size = (int(match.group(1)), int(match.group(2))) if match else self.device.screen_size()
+            match = None if size else re.search(r'framebuffer: \d+ \((\d{3,4}) x (\d{3,4})\)',
+                                                self.device.shell('cat /tmp/recovery.log 2>/dev/null'))
+            if size or match:
+                found['width'], found['height'] = size or (int(match.group(1)), int(match.group(2)))
         match = re.search(r'Physical density: (\d+)', density)
         if match:
             found['density'] = int(match.group(1))
         self.write('display.json', json.dumps(found, indent=1))
+
+    def usb(self, root: bool):
+        """Which USB controller adb runs on now: what OpenDuet's driver is put together from (OcUsbLib)."""
+        text = (self.device.su if root else self.device.shell)(OcUsbLib.READ)
+        found = OcUsbLib.seen(text)
+        self.write('usb.json', json.dumps(found, indent=1))
 
     def partitions(self, root: bool) -> dict[str, dict]:
         sizes = {}
@@ -126,7 +144,9 @@ class Dump:
             if len(parts) == 4 and parts[2].isdigit():
                 sizes[parts[3]] = int(parts[2]) * 1024
         found = {}
-        for where in ('/dev/block/by-name', '/dev/block/bootdevice/by-name'):
+        # (the last two: recoveries of phones from before Android 8 or so have no other)
+        for where in ('/dev/block/by-name', '/dev/block/bootdevice/by-name', '/dev/block/platform/*/by-name',
+                      '/dev/block/platform/*/*/by-name'):
             listing = self.device.shell(f'ls -l {where}/')
             if root and ('denied' in listing or '->' not in listing):
                 listing = self.device.su(f'ls -l {where}/')
@@ -171,7 +191,7 @@ class Dump:
         return tree
 
     def boot_image(self, props: dict[str, str], partitions: dict):
-        """The stock boot image's header (boot/header.bin) and device trees (dtb/stock.dtb): ABL picks the phone's
+        """The stock boot image's header (boot/header.bin) and device trees (dtb/stock.dtb): ABL or LK picks the phone's
         tree from them and lays dtbo's overlays on it, so the boot image OpenCore makes carries them as they are. The
         maker's kernel is not kept."""
         slot = props.get('ro.boot.slot_suffix', '')
@@ -192,7 +212,9 @@ class Dump:
         if boot[:8] != b'ANDROID!':
             self.note('the boot partition was not read: the device trees for ABL are the live one')
             return
-        self.write('boot/header.bin', boot[:4096])
+        page = bootimg.stock_page(boot) or 0
+        mediatek = page and boot[page:page + 4] == lk.MTK_MAGIC
+        self.write('boot/header.bin', boot[:max(4096, page + lk.MTK_HEADER if mediatek else 0)])
         try:
             footer = avb.read_footer(boot)
         except avb.AvbError as error:
@@ -287,6 +309,7 @@ class Dump:
         props = self.properties()
         self.proc(root)
         self.display()
+        self.usb(root)
         partitions = self.partitions(root)
         self.device_tree(root)
         if root:
@@ -297,7 +320,7 @@ class Dump:
         if not firmware:
             self.files.update({name: digest for name, digest in self.earlier_digests().items()
                                if name.startswith('firmware/') and (self.out / name).is_file()})
-        manifest = {'tool': f'HackiOS OpenCore {__version__}', 'date': datetime.datetime.now().isoformat(timespec='seconds'),
+        manifest = {'tool': f'Darwin OpenCore {__version__}', 'date': datetime.datetime.now().isoformat(timespec='seconds'),
                     'root': root, 'device': props.get('ro.product.device', ''), 'notes': self.notes,
                     'files': dict(sorted(self.files.items()))}
         (self.out / 'manifest.json').write_text(json.dumps(manifest, indent=1))

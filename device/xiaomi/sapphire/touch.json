@@ -1,0 +1,12 @@
+{
+  "panel": "qcom,mdss_dsi_panel_n7_38_0c_0a_fhdp_video",
+  "compatible": "focaltech,fts",
+  "bus_reg": [78151680, 16384],
+  "address": 56,
+  "coordinates": [0, 0, 17279, 38399],
+  "irq": [80, 2],
+  "reset": [86, 1],
+  "avdd": [36, 0],
+  "contacts": 10,
+  "hardware_enabled": false
+}

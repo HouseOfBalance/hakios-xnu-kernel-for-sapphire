@@ -296,11 +296,159 @@ command_about(int argc, char **argv)
 	about();
 }
 
+#ifdef SAPPHIRE_ADB_CONSOLE
+/* PID 1 sees physical GIC slots, independent of logical CPU indices. */
+static void check_smp(void)
+{
+	uint64_t count = 0, status = 0;
+	sysctl_number("hw.ncpu", &count);
+	uint32_t mask = count == 7 ? 0xfe : count == 3 ? 0xe : 0;
+	for (int i = 0; mask && i < 200; i++) {
+		if (!sysctl_number("kern.darwin.sapphire_smp", &status)) break;
+		if ((status & 0xffffff) == mask * 0x010101u && (status >> 24 == 27 || status >> 24 == 19)) {
+			say("PASS SMP GICR timer SGI masks="); say_number(mask);
+			say(" ppi="); say_number(status >> 24); say("\n");
+			return;
+		}
+#ifdef SAPPHIRE_QMP_TEST
+		/* Idle CPUs can go tickless. Give each online CPU work, then
+		 * require the actual timer and IPI masks as before. */
+		if (i == 20 && !sapphire_exercise_cpus((unsigned)count)) {
+			say("FAIL SMP worker launch\n");
+			return;
+		}
+#endif
+		sleep_us(10000);
+	}
+	say("FAIL SMP cpus="); say_number(count); say(" status="); say_number(status); say("\n");
+}
+
+static void command_battery(int argc,char **argv)
+{
+	(void)argc; (void)argv;
+	uint64_t mv=0;
+	if (sysctl_number("kern.darwin.sapphire_voltage",&mv)) {
+		say("PM7250B QG "); say_number(mv); say(" mV\n");
+	} else {
+		char board[64];
+		if (sysctl_string("hw.board.name",board,sizeof(board)) && same(board,"qemu-virt"))
+			say("QEMU: no physical gauge\n");
+		else say("voltage unavailable\n");
+	}
+}
+static int mount_md1(int detach)
+{
+	long err = detach ? syscall6(159, (long)"/tmp", 0, 0, 0, 0, 0) : 0;
+	if (!err) err = syscall6(167, (long)"apfs", (long)"/tmp", 0, (long)"/dev/md1,rw", 0, 0);
+	if (err) say_failed("APFS", "/tmp", err);
+	else say("APFS md1 on /tmp\n");
+	return err == 0;
+}
+
+static void mount_scratch(int argc, char **argv)
+{
+	(void)argv;
+	mount_md1(argc != 0);
+}
+
+/* Only write after the explicit RAM disk mount. Cover 4K blocks and a 16K page. */
+static int scratch_test(void)
+{
+	enum { SYS_unlink = 10, SYS_pwrite = 154, O_CREAT = 0x200, O_EXCL = 0x800 };
+	static const char path[] = "/tmp/test-md1";
+	static unsigned char data[16385], check[16385];
+	if (!mount_md1(0)) return 0;
+	long fd = syscall6(SYS_open, (long)path, O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0, 0);
+	if (fd < 0) return 0;
+	for (unsigned i = 0; i < sizeof(data); i++) data[i] = (unsigned char)(i ^ (i >> 8));
+	int ok = syscall6(SYS_write, fd, (long)data, sizeof(data), 0, 0, 0) == sizeof(data);
+	for (unsigned i = 4095; i <= 4097; i++) data[i] ^= 0x5a;
+	ok = ok && syscall6(SYS_pwrite, fd, (long)&data[4095], 3, 4095, 0, 0) == 3;
+	if (syscall6(SYS_close, fd, 0, 0, 0, 0, 0) || !ok || !mount_md1(1)) return 0;
+	fd = syscall6(SYS_open, (long)path, 0, 0, 0, 0, 0);
+	if (fd < 0) return 0;
+	ok = syscall6(SYS_read, fd, (long)check, sizeof(check), 0, 0, 0) == sizeof(check);
+	for (unsigned i = 0; i < sizeof(data); i++) if (data[i] != check[i]) ok = 0;
+	ok = ok && syscall6(SYS_read, fd, (long)check, 1, 0, 0, 0) == 0;
+	if (syscall6(SYS_close, fd, 0, 0, 0, 0, 0) || !ok) return 0;
+	if (syscall6(SYS_unlink, (long)path, 0, 0, 0, 0, 0) || !mount_md1(1)) return 0;
+	fd = syscall6(SYS_open, (long)path, 0, 0, 0, 0, 0);
+	if (fd >= 0) syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	return fd == -2; /* ENOENT */
+}
+
+/* This image has no symlinks and the shell cannot create them. Restrict
+ * writes to the disposable volume, including in multi-path commands. */
+static void scratch_command(int argc, char **argv)
+{
+	int writing = same(argv[0],"write"), first=1;
+	if (writing && argc>1 && same(argv[1],"-a")) first++;
+	for (int i=first;i<argc;i++) {
+		char *p=argv[i];
+		if (length(p)<6 || p[0]!='/' || p[1]!='t' || p[2]!='m' || p[3]!='p' || p[4]!='/')
+			goto invalid;
+		for (;*p;p++) if (p[0]=='.' && p[1]=='.') goto invalid;
+		if (writing) break;
+	}
+	if (writing) command_write(argc,argv);
+	else if (same(argv[0],"rm")) command_rm(argc,argv);
+	else if (same(argv[0],"touch")) command_touch(argc,argv);
+	else command_mkdir(argc,argv);
+	return;
+invalid:
+	say("Use an absolute /tmp/ path without ..\n");
+}
+void command_netup(int, char **);
+void command_ip(int, char **);
+void command_chunk(int, char **);
+void command_sapphire_tool(int, char **);
+static void command_timer(int argc, char **argv)
+{
+	(void)argc;
+	(void)argv;
+	int64_t start = now_us();
+	for (int i = 0; i < 5; ++i) sleep_us(20000);
+	int64_t elapsed = now_us() - start;
+	say("5 wakes in ");
+	say_number(elapsed);
+	say(" us\n");
+}
+#endif
+
 /* the commands, by what of the kernel they try: an entry with no name is a heading of help's */
 static const struct {
 	const char *name, *what;
 	void (*run)(int argc, char **argv);
 } commands[] = {
+#ifdef SAPPHIRE_ADB_CONSOLE
+	{ "battery", "read PM7250B battery voltage", command_battery },
+	{ "draw", "IOSurface test pattern", command_draw },
+	{ "netup", "bring up private USB IP tunnel", command_netup },
+	{ "ip", "USB IPv4 frame", command_ip },
+	{ "chunk", "gateway file transfer under /tmp", command_chunk },
+	{ "mkdir", "/tmp/DIR", scratch_command },
+	{ "touch", "/tmp/FILE", scratch_command },
+	{ "write", "[-a] /tmp/FILE WORDS...", scratch_command },
+	{ "rm", "/tmp/PATH...", scratch_command },
+	{ "remount", "detach and reattach the APFS scratch disk", mount_scratch },
+	{ "uname", "[-a|-s|-m|-r] kernel and machine", command_sapphire_tool },
+	{ "getpid", "child and parent process IDs", command_sapphire_tool },
+	{ "whoami", "effective account name for root", command_sapphire_tool },
+	{ "threads", "measure a workload on the active CPUs", command_threads },
+	{ "timer", "measure five 20 ms sleeps", command_timer },
+	{ "help", "what this shell can do", command_help },
+	{ "echo", "WORDS... say them", command_echo },
+	{ "cd", "[DIR] where relative paths start from", command_cd },
+	{ "pwd", "where that is", command_pwd },
+	{ "about", "what the kernel says of itself", command_about },
+	{ "uptime", "how long the kernel has run", command_uptime },
+	{ "date", "the date and time, UTC", command_date },
+	{ "ls", "[PATH...] what is in a directory (this one, without a PATH)", command_ls },
+	{ "cat", "FILE... what is in a file", command_cat },
+	{ "stat", "PATH... kind, permissions, links, inode, size, owner; where a symbolic link points", command_stat },
+	{ "ps", "the processes", command_ps },
+	{ "id", "this process's user and group, real and effective", command_id },
+#else
 	{ NULL, "the shell", NULL },
 	{ "help", "what this shell can do", command_help },
 	{ "echo", "WORDS... say them", command_echo },
@@ -396,6 +544,7 @@ static const struct {
 	{ NULL, "devices", NULL },
 	{ "input", "[COUNT] what the touch screen and the buttons say", command_input },
 	{ "tone", "HZ [SECONDS] a sine wave on the sound device", command_tone },
+#endif
 };
 
 void
@@ -453,6 +602,40 @@ run(char *text)
  */
 __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tb _start_with_stack\n");
 
+#ifdef SAPPHIRE_ADB_CONSOLE
+static char reply[16384];
+static size_t reply_used;
+int capturing;
+
+size_t udp_command(char *line,char **text)
+{
+	char *p=line;
+	while(*p==' '||*p=='\t') p++;
+	for(char *q=p;*q;q++) if(*q<' '||*q>'~') return 2000;
+	if((p[0]=='i'&&p[1]=='p'&&(!p[2]||p[2]==' ')) || !*p) return 2000;
+	run(p);
+	size_t n=reply_used;
+	reply_used=0;
+	*text=reply;
+	return n;
+}
+
+long capture(const char *data, long count)
+{
+	static const char overflow[] = "\n[output truncated]\n";
+	for (long i = 0; i < count; i++) {
+		if (reply_used >= sizeof(reply) - 1) break;
+		if (reply_used == sizeof(reply) - sizeof(overflow)) {
+			for (size_t k = 0; k < sizeof(overflow)-1; k++) reply[reply_used++] = overflow[k];
+			break;
+		}
+		unsigned char c = data[i];
+		reply[reply_used++] = (c == '\n' || c == '\t' || (c >= 32 && c < 127)) ? c : '.';
+	}
+	return count;
+}
+#endif
+
 void start_with_stack(long *stack);
 
 void
@@ -460,7 +643,6 @@ start_with_stack(long *stack)
 {
 	int argc = (int)stack[0];
 	char **argv = (char **)(stack + 1);
-	char text[256];
 	long fd = syscall6(SYS_open, (long)"/dev/console", O_RDWR | O_NOCTTY, 0, 0, 0, 0);
 
 	if (fd >= 0) {
@@ -489,6 +671,45 @@ start_with_stack(long *stack)
 			syscall6(SYS_sigsuspend, 0, 0, 0, 0, 0, 0);
 		}
 	}
+#ifdef SAPPHIRE_ADB_CONSOLE
+    say(scratch_test() ? "PASS APFS md1 16385 bytes pwrite remount unlink\n" : "FAIL APFS md1\n");
+    say("NIGHT begin\n");
+    char legacy[]="uname -a";
+    run(legacy);
+    char *who[]={"whoami",NULL}, *pid[]={"getpid",NULL};
+    char *chains[]={"chains",NULL}, *runtime[]={"runtime",NULL}, *ring[]={"ring",NULL};
+    command_sapphire_tool(1,who);
+    for(unsigned i=0;i<3;i++) {
+        command_sapphire_tool(1,pid);
+        command_sapphire_tool(1,chains);
+        command_sapphire_tool(1,runtime);
+    }
+    command_sapphire_tool(1,ring);
+    char *lifecycle[]={"lifecycle",NULL};
+    command_sapphire_tool(1,lifecycle);
+    char *vmtest[]={"lifecycle","vm",NULL};
+    command_sapphire_tool(2,vmtest);
+    char *contexts[]={"lifecycle","pair",NULL};
+    command_sapphire_tool(2,contexts);
+    char *normal[]={"gpusvc","normal",NULL};
+    command_sapphire_tool(2,normal);
+    char *crash[]={"gpusvc","crash",NULL};
+    command_sapphire_tool(2,crash);
+    char *restart[]={"gpusvc","pset",NULL};
+    command_sapphire_tool(2,restart);
+    char *supervisor[]={"gpusup",NULL};
+    command_sapphire_tool(1,supervisor);
+    char *loss[]={"gpusup","loss",NULL};
+    command_sapphire_tool(2,loss);
+    char *gap[]={"gpusup","gap",NULL};
+    command_sapphire_tool(2,gap);
+    char *fb_draw[]={"draw",NULL};
+    command_draw(1,fb_draw);
+    check_smp();
+    say("NIGHT end\n");
+    for (;;) sleep_us(100000);
+#else
+	char text[256];
 	say("a shell on the console: help lists what it can do\n");
 	for (;;) {
 		say("# ");
@@ -504,4 +725,5 @@ start_with_stack(long *stack)
 		}
 		run(text);
 	}
+#endif
 }

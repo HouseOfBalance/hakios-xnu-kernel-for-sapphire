@@ -57,13 +57,22 @@ wdt_set_ms(uint64_t ms)
 	}
 }
 
+/* is this QEMU's machine? There is no hypervisor's watchdog there, and there is fw_cfg. */
+static int
+on_qemu(void)
+{
+	return str_eq(PLAT->name, "qemu-virt");
+}
+
 static void
 wdt_arm(void)
 {
 	uint64_t ctl = 0, since = 0;
 
-	if (PLAT == &platform_qemu_virt) {
-		return; /* SMC is not routed anywhere useful on QEMU virt */
+	if (on_qemu() || PLAT->psci_hvc) {
+		/* The watchdog is asked for with SMC: on QEMU virt, and wherever the firmware is called with HVC, nothing takes
+		 * one, and the instruction is undefined. A board from the boot data may be QEMU's under another name. */
+		return;
 	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);

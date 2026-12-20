@@ -1,0 +1,32 @@
+{
+  "codename": "sapphire",
+  "vendor": "xiaomi",
+  "title": "Redmi Note 13 4G",
+  "product": "darwin_sapphire",
+  "soc": "sm6225",
+  "soc_family": "sm6xxx",
+  "gpu": "Adreno 610",
+  "cpus": 8,
+  "framebuffer": "0x5C000000",
+  "display": {
+    "width": 1080,
+    "height": 2400
+  },
+  "default_defconfig": "sapphire",
+  "boot": {
+    "fastboot_product": "sapphire",
+    "header_version": 4,
+    "page": 4096,
+    "ab": true,
+    "dynamic_partitions": true,
+    "ram_only": true
+  },
+  "bootargs": [
+    "-v",
+    "console_screen=1",
+    "console_scale=2",
+    "ufs=0",
+    "gpu=0",
+    "thermal=0"
+  ]
+}

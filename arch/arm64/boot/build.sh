@@ -20,15 +20,18 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$HERE/../../.." && pwd)     # (the repository: this is arch/arm64/boot)
 # the compiler, the linker, the load address, more flags: build.config.loader (LOADER_BUILD_CONFIG: another file of the top)
+DARWIN=$TOP
 DARWIN_TREE=$TOP
-export DARWIN_TREE
+export DARWIN DARWIN_TREE
 # shellcheck source=../../../build.config.loader
 . "$TOP/${LOADER_BUILD_CONFIG:-build.config.loader}"
 DT=${IDENTITY:-${IOS:-$TOP/../ios27}/DeviceTree.bin}
 # LOADER_OUT=DIR: loader.efi (and loader.obj) there instead of here, e.g. one of another PAYLOAD_BASE for QEMU
 OUT=$(cd "${LOADER_OUT:-$HERE}" && pwd)
 cd "$HERE"
-if [ -s "$DT" ]; then
+if [ "${LOADER_BUILD_CONFIG:-}" = build.config.sapphire ]; then
+	python3 mkidentity.py --placeholder > identity.h.new
+elif [ -s "$DT" ]; then
 	python3 mkidentity.py "$DT" > identity.h.new
 elif [ ! -f identity.h ] || grep -q -- '--placeholder' identity.h; then
 	python3 mkidentity.py --placeholder > identity.h.new

@@ -43,6 +43,8 @@
 
 #define GICD_CTLR               0x0000
 #define GICD_CTLR_ENABLE_G1NS   (1u << 1)
+#define GICD_CTLR_DS            (1u << 6)
+#define GICD_CTLR_ENABLE_G1     (1u << 0)
 #define GICD_CTLR_ARE_NS        (1u << 4)
 #define GICD_CTLR_RWP           (1u << 31)
 #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
@@ -75,7 +77,35 @@
 
 #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
 #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
-#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
+static uint32_t gicd_initial;
+static volatile uint64_t timer_irqs[MAX_CPUS];
+static uint32_t gic_vtimer = 27;            /* EL1 virtual timer PPI */
+#ifdef XNU_ARMV80
+/* Physical slot = Aff1 * 4 + Aff0. Publish only after GICR_TYPER matched.
+ * Each CPU is the sole writer of its own slot and interrupt counters. */
+static uint32_t sapphire_slot[MAX_CPUS];
+static uint64_t sapphire_ipis[MAX_CPUS];
+uint32_t gic_v3_sapphire_status(void);
+
+uint32_t
+gic_v3_sapphire_status(void)
+{
+	uint32_t status = gic_vtimer << 24;
+
+	for (unsigned i = 0; i < MAX_CPUS; i++) {
+		uint32_t bit = __atomic_load_n(&sapphire_slot[i], __ATOMIC_ACQUIRE);
+		status |= bit;
+		if (__atomic_load_n(&timer_irqs[i], __ATOMIC_RELAXED)) {
+			status |= bit << 8;
+		}
+		if (__atomic_load_n(&sapphire_ipis[i], __ATOMIC_RELAXED)) {
+			status |= bit << 16;
+		}
+	}
+	return status;
+}
+#endif
+
 #define GIC_INTID_SPI_MIN       32
 #define GIC_INTID_SPURIOUS_MIN  1020
 #define GIC_INTID_SPURIOUS_MOST 1023        /* 1020 to 1023 are no interrupt; above them there are others */
@@ -351,11 +381,15 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
-		if (intid == GIC_INTID_VTIMER) {
+		if (intid == gic_vtimer) {
+			__atomic_store_n(&timer_irqs[cpu], timer_irqs[cpu] + 1, __ATOMIC_RELAXED);
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
 		} else if (intid == GIC_SGI_SIGNAL) {
+#ifdef XNU_ARMV80
+			__atomic_store_n(&sapphire_ipis[cpu], sapphire_ipis[cpu] + 1, __ATOMIC_RELAXED);
+#endif
 			cpu_signal_handler();
 		} else if (intid == GIC_SGI_STOP) {
 			/* comes back only if nobody has in fact asked for that */
@@ -462,7 +496,7 @@ gic_v3_irq_sleep_enter(void)
 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
 
 	if (gicr != 0) {
-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer)) = GIC_PRIORITY_SLEEP_TIMER;
 	}
 	__builtin_arm_dsb(DSB_SY);
 	__builtin_arm_wsr64("ICC_PMR_EL1", GIC_PRIORITY_SLEEP_MASK);
@@ -475,7 +509,7 @@ gic_v3_irq_sleep_exit(void)
 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
 
 	if (gicr != 0) {
-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer)) = GIC_PRIORITY_DEFAULT;
 	}
 	__builtin_arm_dsb(DSB_SY);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
@@ -515,7 +549,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine;
 
 	/*
 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
@@ -546,6 +580,10 @@ gic_v3_irq_cpu_init(void)
 			panic("gic: the device tree's /arm-io/gic reg is unusable: distributor 0x%llx size 0x%llx, "
 			    "redistributors 0x%llx size 0x%llx", reg[0], reg[1], reg[2], reg[3]);
 		}
+		/* Khaje uses PPI 3 (INTID 19). QEMU uses PPI 11. */
+		if (SecureDTGetProperty(entry, "virtual-timer-intid", &prop, &prop_size) == kSuccess &&
+		    prop_size == sizeof(uint32_t) && *(const uint32_t *)prop == 19)
+			gic_vtimer = 19;
 		simple_lock_init(&gic_spi_lock, 0);
 		gicd_base = ml_io_map(gicd_phys, reg[1]);
 		gicr_base = ml_io_map(gicr_phys, reg[3]);
@@ -576,6 +614,21 @@ gic_v3_irq_cpu_init(void)
 		return;                 /* already set up, and not shut down since */
 	}
 
+	/* Enable affinity routing before GICR_ISENABLER0. Without it,
+	 * PPI enables at the redistributor can be write-ignored. */
+	uint32_t ctlr = gic_read32(gicd_base + GICD_CTLR);
+	if (!cpu) gicd_initial = ctlr;
+	/* In the non-secure view on two-security-state hardware, bit 0 is
+	 * EnableGrp1. In the single-state view it would enable Group 0. */
+	uint32_t required = GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS;
+	if (!(ctlr & GICD_CTLR_DS)) required |= GICD_CTLR_ENABLE_G1;
+	if ((ctlr & required) != required) {
+		gic_write32(gicd_base + GICD_CTLR, ctlr | required);
+		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+			/* wait for the write to take effect */
+		}
+	}
+
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
 	__builtin_arm_isb(ISB_SY);
@@ -583,6 +636,13 @@ gic_v3_irq_cpu_init(void)
 	/* (where its redistributor is does not change: looked for once) */
 	if (gicr_cpu_base[cpu] == 0) {
 		gicr_cpu_base[cpu] = gic_find_redistributor();
+#ifdef XNU_ARMV80
+		uint32_t affinity = *(volatile uint64_t *)(gicr_cpu_base[cpu] + GICR_TYPER) >> 32;
+		if ((affinity & ~0x103u) == 0) {
+			unsigned slot = (affinity >> 8) * 4 + (affinity & 3);
+			__atomic_store_n(&sapphire_slot[cpu], 1u << slot, __ATOMIC_RELEASE);
+		}
+#endif
 	}
 	gicr = gicr_cpu_base[cpu];
 
@@ -599,6 +659,7 @@ gic_v3_irq_cpu_init(void)
 	 * kernel switched off in the middle of one (a return to the boot loader, started again
 	 * since) may still have it marked active, and would then never see another.
 	 */
+	mine = 1u << gic_vtimer;
 	if (ml_get_cpu_count() > 1) {
 		uint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
 
@@ -612,17 +673,8 @@ gic_v3_irq_cpu_init(void)
 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
-	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer)) = GIC_PRIORITY_DEFAULT;
 	gic_write32(gicr + GICR_ISENABLER0, mine);
-
-	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
-	uint32_t ctlr = gic_read32(gicd_base + GICD_CTLR);
-	if ((ctlr & (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) != (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) {
-		gic_write32(gicd_base + GICD_CTLR, ctlr | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS);
-		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
-			/* wait for the write to take effect */
-		}
-	}
 
 	/*
 	 * CPU interface: accept all priorities, no preemption grouping, Group 1 on. And no priority
@@ -630,6 +682,8 @@ gic_v3_irq_cpu_init(void)
 	 * kernel that left in the middle of an interrupt without ending it would leave this one
 	 * waiting for an end that never comes.
 	 */
+	/* gic_irq_handler uses EOIR for priority drop and deactivate. */
+	__builtin_arm_wsr64("ICC_CTLR_EL1", __builtin_arm_rsr64("ICC_CTLR_EL1") & ~2ULL);
 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
@@ -639,7 +693,26 @@ gic_v3_irq_cpu_init(void)
 
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	    (void *)gicd_base, cpu, (void *)gicr, gic_vtimer);
 }
 
+#ifdef XNU_ARMV80
+void sapphire_timer_report(void);
+void
+sapphire_timer_report(void)
+{
+	int cpu = cpu_number();
+	vm_offset_t r = gicr_cpu_base[cpu];
+	if (!r) return;
+	extern void loader_log_line(const char *);
+	char line[300];
+	snprintf(line, sizeof(line), "vtimer cpu=%d intid=%u irq=%llu ctl=%llx delta=%lld en=%x pend=%x active=%x group=%x gicd=%x->%x pmr=%llx icc=%llx highest=%llx\n",
+	    cpu, gic_vtimer, timer_irqs[cpu], __builtin_arm_rsr64("CNTV_CTL_EL0"),
+	    (long long)(__builtin_arm_rsr64("CNTV_CVAL_EL0") - __builtin_arm_rsr64("CNTVCT_EL0")),
+	    gic_read32(r+GICR_ISENABLER0), gic_read32(r+GICR_SGI_BASE+0x200),
+	    gic_read32(r+GICR_SGI_BASE+0x300), gic_read32(r+GICR_IGROUPR0), gicd_initial, gic_read32(gicd_base),
+	    __builtin_arm_rsr64("ICC_PMR_EL1"), __builtin_arm_rsr64("ICC_CTLR_EL1"), __builtin_arm_rsr64("ICC_HPPIR1_EL1"));
+	loader_log_line(line);
+}
+#endif
 #endif /* GENERIC_GIC_V3_IRQ */

@@ -146,6 +146,247 @@ sysctl_restart_phone SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_DECL(_kern_darwin);
+#ifdef XNU_ARMV80
+#include "mmio.h"
+#include "spmi.h"
+#include <pexpert/device_tree.h>
+#include "board.h"
+#include "kconfig.h"
+#include "geni_i2c.h"
+#include "sapphire_hw.h"
+
+static bool
+sapphire_resources(const char *name, void *out, unsigned len)
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned size;
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, name, &value, &size) != kSuccess || size != len) return false;
+	memcpy(out, value, len);
+	return true;
+}
+
+static bool
+sapphire_physical(void)
+{
+	const struct darwin_board *board = darwin_board();
+	return board && !strcmp(board->name, "sapphire") && !darwin_board_has(DARWIN_HAS_VIRTIO);
+}
+
+int
+darwin_sapphire_cp_open(struct a610_queue *q, const struct sapphire_cp_lease *l)
+{
+	struct khaje_gpu_profile p;
+	if (!sapphire_physical() || !q || q->regs || !l || !l->powered || !l->clocks ||
+	    !l->authenticated || !l->exclusive || !l->pinned_coherent ||
+	    !sapphire_resources("sapphire-a610", &p, sizeof(p)) ||
+	    l->physical != p.gpu || l->reg_bytes != p.gpu_bytes) return ENODEV;
+	enum a610_result result = a610_attach(q, &p, true, l->regs, l->reg_bytes,
+	    l->ring, l->ring_bytes, l->ring_va, l->scratch, l->scratch_bytes, l->scratch_va);
+	return result == A610_OK ? 0 : result == A610_BUSY ? EBUSY : EINVAL;
+}
+
+int
+darwin_sapphire_cp_write(struct a610_queue *q, const uint32_t *data, unsigned n, uint32_t seq)
+{
+	if (!q || !q->regs || !sapphire_physical()) return ENODEV;
+	enum a610_result result = a610_submit(q, data, n, seq);
+	return result == A610_OK ? 0 : result == A610_BUSY ? EBUSY : result == A610_LOST ? EIO : EINVAL;
+}
+
+int
+darwin_sapphire_cp_finish(struct a610_queue *q, unsigned budget)
+{
+	if (!q || !q->regs || !sapphire_physical()) return ENODEV;
+	if (!budget || budget > 100000) return EINVAL;
+	enum a610_result result = a610_wait(q, budget);
+	return result == A610_OK ? 0 : result == A610_TIMEOUT ? ETIMEDOUT : EIO;
+}
+
+#include "sapphire_geni.h"
+
+static void
+sapphire_post(void *sink, unsigned type, unsigned id, unsigned x, unsigned y)
+{
+	(void)sink;
+	_Static_assert(N7_DOWN == DARWIN_TOUCH_DOWN && N7_MOVE == DARWIN_TOUCH_MOVE &&
+	    N7_UP == DARWIN_TOUCH_UP, "Darwin touch ABI");
+	darwin_touch_post(type, id, x, y);
+}
+
+/* The board owner must have reset the panel and enabled the SE2 pins and
+ * source clock. Set up FIFO I2C, identify the chip, and unwind on mismatch. */
+int
+darwin_sapphire_fts_start(struct sapphire_panel *panel, struct darwin_geni_i2c *bus,
+    uint32_t se_phys, bool exclusive_powered)
+{
+	struct n7_resources p;
+	if (!sapphire_physical() || !exclusive_powered || !panel || panel->controller ||
+	    panel->touch.read || !bus || !bus->se.base || bus->se.saved || bus->timing ||
+	    !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
+	    !n7_match(&p) || se_phys != p.se) return ENODEV;
+	if (darwin_geni_i2c_setup(bus, 400000) ||
+	    !n7_probe(&panel->touch, &p, sapphire_geni_read, bus, sapphire_post, NULL)) {
+		darwin_geni_i2c_release(bus);
+		return ENXIO;
+	}
+	panel->controller = bus;
+	return 0;
+}
+
+void
+darwin_sapphire_fts_stop(struct sapphire_panel *panel)
+{
+	if (!panel || !panel->controller) return;
+	n7_stop(&panel->touch);
+	darwin_geni_i2c_release(panel->controller);
+	panel->controller = NULL;
+}
+
+/* Called on a worker in response to a falling edge, never at interrupt level. */
+int
+darwin_sapphire_fts_poll(struct sapphire_panel *panel)
+{
+	if (!panel || !panel->controller) return ENODEV;
+	if (n7_poll(&panel->touch)) return 0;
+	if (panel->touch.read) return EAGAIN;
+	darwin_sapphire_fts_stop(panel);
+	return EIO;
+}
+
+#if CONFIG_VIRTIO_INPUT
+#include "sapphire_gpu_test.h"
+#include "sapphire_touch_test.h"
+
+static int
+sysctl_sapphire_fts SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct n7_resources p;
+	static unsigned started;
+	if (proc_selfpid() != 1 || !darwin_board_has(DARWIN_HAS_VIRTIO)) return EPERM;
+	if (!sapphire_resources("sapphire-fts", &p, sizeof(p)) || !n7_match(&p)) return ENODEV;
+	uint32_t events = 7;
+	if (!req->oldptr) return SYSCTL_OUT(req, &events, sizeof(events));
+	if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQUIRE)) return EBUSY;
+	int failed = sapphire_fts_run(&p, sapphire_post);
+	if (failed) {
+		printf("N7 fixture failed at %d\n", failed);
+		return EIO;
+	}
+	return SYSCTL_OUT(req, &events, sizeof(events));
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_fts, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_fts, "I", "N7 report replay on virt only");
+
+static int
+sysctl_sapphire_a610 SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static unsigned running;
+	struct khaje_gpu_profile profile;
+	uint32_t pixels[16];
+	if (proc_selfpid() != 1 || !darwin_board_has(DARWIN_HAS_VIRTIO)) return EPERM;
+	if (!sapphire_resources("sapphire-a610", &profile, sizeof(profile))) return ENODEV;
+	if (__atomic_exchange_n(&running, 1, __ATOMIC_ACQUIRE)) return EBUSY;
+	int failed = sapphire_gpu_run(&profile, pixels);
+	__atomic_store_n(&running, 0, __ATOMIC_RELEASE);
+	if (failed) {
+		printf("A610 fixture failed at %d\n", failed);
+		return EIO;
+	}
+	return SYSCTL_OUT(req, pixels, sizeof(pixels));
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_a610, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_a610, "S", "A610 RAM test on virt only");
+#endif
+
+
+extern uint32_t gic_v3_sapphire_status(void);
+
+static int
+sysctl_sapphire_smp SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (proc_selfpid() != 1) {
+		return EPERM;
+	}
+	uint32_t status = gic_v3_sapphire_status();
+	return SYSCTL_OUT(req, &status, sizeof(status));
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_smp, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_smp, "I", "Khaje GICR, timer and SGI masks by MPIDR, then PPI");
+
+/* PM7250B on SPMI SID 2, peripheral 0x48. Read LAST_ADC_V only.
+ * This is a voltage sample, not state of charge or a charging policy. */
+static int
+sysctl_sapphire_voltage SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static struct darwin_spmi gauge;
+	static int channel = -2;
+	const struct darwin_board *board = darwin_board();
+	if (proc_selfpid() != 1 || !board || strcmp(board->name, "sapphire") ||
+	    board->spmi.core != 0x1c40000 || board->spmi.observer != 0x3e00000 ||
+	    board->spmi.channels != 0) return ENODEV;
+	if (channel == -2) {
+		channel = -1;
+		if (darwin_spmi_map(&gauge) && gauge.version >= ARB_VERSION_5 && gauge.version < ARB_VERSION_7)
+			channel = darwin_spmi_find(&gauge, 0x248, NULL);
+	}
+	if (channel < 0) return ENXIO;
+	uint8_t bytes[2];
+	darwin_spmi_lock();
+	const char *error = darwin_spmi_read(darwin_spmi_observer(&gauge, channel), 0xc0, bytes, 2);
+	darwin_spmi_unlock();
+	if (error) return EIO;
+	uint32_t raw = bytes[0] | ((uint32_t)bytes[1] << 8);
+	uint32_t mv = (uint32_t)((raw * 194637ull + 500000) / 1000000);
+	if (mv < 2000 || mv > 5000) return ERANGE;
+	return SYSCTL_OUT(req, &mv, sizeof(mv));
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_voltage, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_voltage, "I", "PM7250B last ADC battery voltage in mV");
+
+/* Single consumer (PID 1), single producer (loader on CPU0). Publish each
+ * completed transfer with a release store, including the initial ready flag. */
+static struct {
+	char magic[16];
+	uint32_t state, length;
+	char command[256], reply[16384];
+} __attribute__((aligned(64))) sapphire_box = { .magic = "SAPPADBXCONSOLE1" };
+
+static int
+sysctl_sapphire_console SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (proc_selfpid() != 1) return EPERM;
+	uint32_t state = __atomic_load_n(&sapphire_box.state, __ATOMIC_ACQUIRE);
+	int error;
+	if (req->newptr != USER_ADDR_NULL) {
+		if (state != 3 || !req->newlen || req->newlen > sizeof(sapphire_box.reply)) return EINVAL;
+		error = SYSCTL_IN(req, sapphire_box.reply, req->newlen);
+		if (!error) {
+			sapphire_box.length = (uint32_t)req->newlen;
+			__atomic_store_n(&sapphire_box.state, 4, __ATOMIC_RELEASE);
+		}
+		return error;
+	}
+	if (req->oldptr == USER_ADDR_NULL || req->oldlen < sizeof(sapphire_box.command)) return EINVAL;
+	extern void sapphire_timer_report(void);
+	if (!state || state == 2) sapphire_timer_report();
+	if (!state) {
+		__atomic_store_n(&sapphire_box.state, 1, __ATOMIC_RELEASE);
+	}
+	if (state != 2) return EBUSY;
+	error = SYSCTL_OUT(req, sapphire_box.command, sizeof(sapphire_box.command));
+	if (!error) __atomic_store_n(&sapphire_box.state, 3, __ATOMIC_RELEASE);
+	return error;
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_console, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_console, "S,sapphire_console", "RAM console for PID 1");
+#endif
 SYSCTL_PROC(_kern_darwin, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
 

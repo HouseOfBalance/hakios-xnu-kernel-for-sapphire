@@ -13,6 +13,8 @@ struct platform {
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
 	int uefi_charger;                /* the firmware has Qualcomm's charger protocols: the battery is read through them */
+	uint32_t mpidrs[8];              /* optional MPIDR.Aff2:Aff1:Aff0 by logical core */
+	int explicit_ids;
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
@@ -39,3 +41,16 @@ struct platform {
  * (bsd/dev/board/board.c).
  */
 #include "platforms.h"
+
+static uint64_t core_affinity(const struct platform *p, int core)
+{
+	if (core < 0 || core >= p->cores) return ~0ULL;
+	return p->explicit_ids ? p->mpidrs[core] : (uint64_t)core << p->core_shift;
+}
+
+static int core_index(const struct platform *p, uint64_t affinity)
+{
+	for (int i = 0; i < p->cores; ++i)
+		if (core_affinity(p, i) == affinity) return i;
+	return -1;
+}

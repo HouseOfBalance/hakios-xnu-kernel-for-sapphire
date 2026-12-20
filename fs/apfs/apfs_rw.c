@@ -253,6 +253,14 @@ rw_dev_flush(void *ctx)
 	struct apfs_rwmount *rm = ctx;
 	uint64_t t0 = mach_absolute_time();
 	int error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZE, NULL, FWRITE, vfs_context_kernel());
+#ifdef XNU_ARMV80
+	/* XNU memdev completes writes synchronously and has no disk cache. */
+	if (error == ENOTTY) {
+		dk_memdev_info_t info = {0};
+		if (VNOP_IOCTL(rm->rm_devvp, DKIOCGETMEMDEVINFO, (caddr_t)&info, FREAD, vfs_context_kernel()) == 0 &&
+		    info.mi_mdev) error = 0;
+	}
+#endif
 
 	rm->rm_t_flush += rw_us(t0);
 	rm->rm_n_flush++;

@@ -1,4 +1,31 @@
 /* Part of the loader (included by loader.c, not compiled alone): the one partition a write may reach: is this it?. */
+static char block_darwin_part[40];      /* darwin_part=NAME: the partition NAME is Darwin's, given to the kernel as "darwin" */
+static unsigned block_darwin_renamed;   /* how many partitions were handed on as "darwin" this run */
+
+/*
+ * The names the kernel and this loader look for are "darwin"; a person may have called the partition something else
+ * (the app's Disk page renames them). With darwin_part=NAME that one is handed on as "darwin", and one that really is
+ * called "darwin" stays out of the way as "darwin_".
+ */
+static void
+block_darwin_alias(char *name)
+{
+	unsigned k = 0;
+
+	if (block_darwin_part[0] == '\0') {
+		return;
+	}
+	while (block_darwin_part[k] != '\0' && name[k] == block_darwin_part[k]) {
+		k++;
+	}
+	if (block_darwin_part[k] == '\0' && name[k] == '\0') {
+		name[0] = 'd', name[1] = 'a', name[2] = 'r', name[3] = 'w', name[4] = 'i', name[5] = 'n', name[6] = '\0';
+		block_darwin_renamed++;
+	} else if (name[0] == 'd' && name[1] == 'a' && name[2] == 'r' && name[3] == 'w' && name[4] == 'i' &&
+	    name[5] == 'n' && name[6] == '\0') {
+		name[6] = '_', name[7] = '\0';
+	}
+}
 /*
  * Is this partition the one a write may reach? Everything about it has to be what it was when the
  * port was set up; one field out of place and nothing is written this run. The name UEFI reports

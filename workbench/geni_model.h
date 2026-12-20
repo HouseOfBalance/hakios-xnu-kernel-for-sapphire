@@ -23,7 +23,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#ifndef GENI_MODEL_FREESTANDING
 #include <string.h>
+#define GENI_REPORT(...) fprintf(stderr, __VA_ARGS__)
+#else
+/* Freestanding tests inspect the corresponding error counters. */
+#define GENI_REPORT(...) ((void)0)
+#endif
 
 #define GENI_MODEL_BASE         0x00a90000u
 #define GENI_MODEL_FIFO         64              /* the RX FIFO's words the model can hold */
@@ -68,7 +74,11 @@ static struct {
 static inline void
 geni_model_reset(unsigned protocol)
 {
+#ifdef GENI_MODEL_FREESTANDING
+	for (unsigned i = 0; i < sizeof(geni); ++i) ((volatile uint8_t *)&geni)[i] = 0;
+#else
 	memset(&geni, 0, sizeof(geni));
+#endif
 	geni.protocol = protocol;
 	geni.version = 0x12;
 	geni.tx_depth = geni.rx_depth = 16;
@@ -176,7 +186,7 @@ geni_model_wr(vm_offset_t address, uint32_t value)
 		geni.commands++;
 		if (geni.running) {
 			geni.while_running++;
-			fprintf(stderr, "MODEL: a command started while one runs\n");
+			GENI_REPORT("MODEL: a command started while one runs\n");
 		}
 		geni.op = value >> 27;
 		geni.addr = value >> 9 & 0x7f;
@@ -206,7 +216,7 @@ geni_model_wr(vm_offset_t address, uint32_t value)
 		if (geni.s_running) {
 			geni.s_overruns++;
 			geni.s_status |= 1u << 1;
-			fprintf(stderr, "MODEL: a read started while one runs\n");
+			GENI_REPORT("MODEL: a read started while one runs\n");
 			break;
 		}
 		geni.s_running = true;
@@ -238,7 +248,7 @@ geni_model_wr(vm_offset_t address, uint32_t value)
 		}
 		if (++geni.tx_words > geni.tx_depth) {
 			geni.over_depth++;
-			fprintf(stderr, "MODEL: a word into a full TX FIFO\n");
+			GENI_REPORT("MODEL: a word into a full TX FIFO\n");
 		}
 		if (geni.tx_words > geni.most_tx_words) {
 			geni.most_tx_words = geni.tx_words;

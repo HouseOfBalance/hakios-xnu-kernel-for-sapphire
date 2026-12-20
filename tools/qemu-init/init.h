@@ -37,6 +37,12 @@
 static inline long
 syscall6(long number, long a, long b, long c, long d, long e, long f)
 {
+#ifdef SAPPHIRE_ADB_CONSOLE
+	extern int console, capturing;
+	extern long capture(const char *, long);
+	if (number == SYS_write && a == console && capturing)
+		return capture((const char *)b, c);
+#endif
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
 	register long x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
 	register long x16 __asm__("x16") = number;
@@ -205,6 +211,7 @@ void command_serve(int argc, char **argv);
 void command_sleep(int argc, char **argv);
 void command_spawn(int argc, char **argv);
 void command_sysctl(int argc, char **argv);
+int sapphire_exercise_cpus(unsigned count);
 void command_threads(int argc, char **argv);
 void command_tone(int argc, char **argv);
 void command_udp(int argc, char **argv);

@@ -80,13 +80,24 @@ threads_run(unsigned count, uint32_t rounds, void (*work)(void *))
 	return now_us() - start;
 }
 
+#ifdef SAPPHIRE_QMP_TEST
+int
+sapphire_exercise_cpus(unsigned count)
+{
+	const unsigned rounds = 1u << 24;
+	return count && count <= THREADS_MAX && threads_ready() &&
+	    threads_run(count, rounds, thread_work) >= 0 &&
+	    __atomic_load_n(&threads_total, __ATOMIC_ACQUIRE) == (uint64_t)count * (rounds / 2);
+}
+#endif
+
 /* [COUNT]: COUNT threads (as many as processors, if not said) share some counting; how long it took them */
 void
 command_threads(int argc, char **argv)
 {
 	uint32_t processors = 1;
 	size_t size = sizeof(processors);
-	const uint32_t work = 1u << 28;     /* (half a second for one thread, in QEMU: well above the noise) */
+	const uint32_t work = 1u << 25;     /* (half a second for one thread, in QEMU: well above the noise) */
 
 	syscall6(SYS_sysctlbyname, (long)"hw.ncpu", 7, (long)&processors, (long)&size, 0, 0);
 	unsigned count = argc > 1 ? parse_number(argv[1]) : processors;

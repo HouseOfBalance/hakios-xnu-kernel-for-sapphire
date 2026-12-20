@@ -7,6 +7,7 @@
 
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
+#include "arcturus-engine/surface_write.h"
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -85,6 +86,83 @@ TEST(copy_moves_the_bytes) {
     for (size_t i = 0; i < 8192; i++) clean = clean && pb[i] == 0;
     for (size_t i = 8192 + 500000; i < (1 << 20); i++) clean = clean && pb[i] == 0;
     CHECK(clean);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// Compare a surface-local packet with a completed FakeGpu blit, including guard pixels.
+TEST(sapphire_surface_write) {
+    Rig r;
+    uint32_t pixels[24], values[16], before[24];
+    auto bo = buffer(r, sizeof(pixels));
+    memset(bo->contents(), 0x11, sizeof(pixels));
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*bo, 16, sizeof(values), 0xa5));
+    cb->commit();
+    cb->waitUntilCompleted();
+    for (unsigned n = 1; n <= 16; n++) {
+        memset(values, 0xa5, sizeof(values));
+        memset(pixels, 0x11, sizeof(pixels));
+        pm4::Stream s;
+        s.memWrite(16, values, n);
+        auto words = s.words();
+        CHECK(arc_surface_write(pixels, 24, words.data(), words.size()));
+        if (n == 16) CHECK(memcmp(pixels, bo->contents(), sizeof(pixels)) == 0);
+        memset(pixels, 0x33, sizeof(pixels));
+        memcpy(before, pixels, sizeof(pixels));
+        for (unsigned bit = 0; bit < 32; bit++) {
+            words[0] ^= 1u << bit;
+            CHECK(!arc_surface_write(pixels, 24, words.data(), words.size()));
+            words[0] ^= 1u << bit;
+        }
+        CHECK(!arc_surface_write(pixels, 24, words.data(), words.size()-1));
+        words[1] = 17;
+        CHECK(!arc_surface_write(pixels, 24, words.data(), words.size()));
+        words[1] = (25-n)*4;
+        CHECK(!arc_surface_write(pixels, 24, words.data(), words.size()));
+        words[1] = 0;
+        words[2] = 1;
+        CHECK(!arc_surface_write(pixels, 24, words.data(), words.size()));
+        CHECK(!arc_surface_write(pixels, 24, words.data(), 20));
+        CHECK(memcmp(before, pixels, sizeof(pixels)) == 0);
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// The surface interpreter must reject the whole batch before changing any pixel.
+TEST(sapphire_validates_blit_batch_before_writing) {
+    Rig r;
+    uint32_t pixels[64] = {}, reference[64] = {}, color[16];
+    memset(color, 0x55, sizeof(color));
+    auto bo = buffer(r, sizeof(pixels));
+    memset(bo->contents(), 0, sizeof(pixels));
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*bo, 16, 64, 0x55));
+    CHECK(cb->copy(*bo, 16, *bo, 128, 64));
+    cb->commit();
+    cb->waitUntilCompleted();
+    pm4::Stream commands;
+    commands.memWrite(16, color, 16);
+    commands.memcpy(128, 16, 16);
+    auto valid = commands.words();
+    CHECK_EQ(valid.size(), 25u);
+    for (unsigned i = 0; i < 9; ++i) {
+        auto bad = valid;
+        switch (i) {
+        case 0: bad[19] ^= 1u << 15; break;
+        case 1: bad[20] = 0; break;
+        case 2: bad[20] = ~0u; break;
+        case 3: bad[21] = 19; break;
+        case 4: bad[22] = 1; break;
+        case 5: bad[23] = 196; break;
+        case 6: bad[24] = 1; break;
+        case 7: bad[23] = 20; break;
+        case 8: bad.pop_back(); break;
+        }
+        CHECK(!arc_surface_batch(pixels, 64, bad.data(), bad.size()));
+        CHECK(memcmp(pixels, reference, sizeof(pixels)) == 0);
+    }
+    CHECK(arc_surface_batch(pixels, 64, valid.data(), valid.size()));
+    CHECK(memcmp(pixels, bo->contents(), sizeof(pixels)) == 0);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 

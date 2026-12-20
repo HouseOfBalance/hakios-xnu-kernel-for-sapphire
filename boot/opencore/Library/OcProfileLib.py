@@ -1,12 +1,13 @@
 """What a dump says about the phone, as one profile: who it is, its chip, its memory and screen, how it boots, and
-what a HackiOS EFI for it still lacks. Every value says where it came from."""
+what a Darwin EFI for it still lacks. Every value says where it came from."""
 from __future__ import annotations
 
 import json
 import re
+import struct
 from pathlib import Path
 
-from . import OcAvbLib as avb, OcBootImageLib as bootimg, OcDeviceTreeLib as fdt, OcHakiosLib as hakios_lib, OcSocLib as socs
+from . import OcAvbLib as avb, OcBootImageLib as bootimg, OcDeviceTreeLib as fdt, OcDarwinLib as darwin_lib, OcLkLib as lk, OcSocLib as socs, OcUsbLib
 
 DEVICES = json.loads((Path(__file__).resolve().parents[1] / 'Include/Devices.json').read_text())
 APPLE = {'name': 'iPhone 11', 'model': 'iPhone12,1', 'system': 'iOS'}
@@ -17,6 +18,24 @@ SPLASH_LABELS = ('cont_splash_region', 'splash_region', 'cont_splash_mem', 'disp
 
 def slug(text: str) -> str:
     return re.sub(r'[^a-z0-9-]+', '-', (text or '').lower()).strip('-')
+
+
+# The codename, where Android or the bootloader says it, the surest first. Some makers build one system or one vendor
+# partition for many phones, and it says its own name there (Xiaomi's "mivendor"): that is no phone's, and is passed over.
+NAMED = ('ro.product.vendor.device', 'ro.product.odm.device', 'ro.product.device', 'ro.build.product', 'ro.boot.hwname',
+         'ro.product.product.device', 'ro.product.system.device')
+SHARED = re.compile(r'(mi(vendor|system|product|odm)|missi|mssi|qssi|gsi|generic|vendor|common|twrp)([_-]\w+)*', re.I)
+
+
+def names_of(props: dict) -> list[str]:
+    """Every name of the phone itself its properties have, the surest first."""
+    found = [props.get(key, '').strip() for key in NAMED]
+    return list(dict.fromkeys(name for name in found if name and not SHARED.fullmatch(name)))
+
+
+def codename(props: dict) -> str:
+    """The phone's codename; where there are only shared ones, the first of those; '' for none."""
+    return slug(next(iter(names_of(props) or [props[key] for key in NAMED if props.get(key)]), ''))
 
 
 def known(name: str) -> dict:
@@ -57,6 +76,21 @@ def splash(root: fdt.Node, regs) -> tuple[int, int] | None:
     return None
 
 
+def mediatek_screen(root: fdt.Node) -> tuple[int, int] | None:
+    """(address, bytes kept) of the screen MediaTek's LK lit, from what it tells its kernel in /chosen: one record as it lay
+    in its memory, or, in newer ones, a property each. OpenDuet reads the same on the phone (Swift/Board.swift)."""
+    chosen = root.find('/chosen')
+    record = chosen.props.get('atag,videolfb', b'') if chosen else b''
+    if len(record) >= 20:
+        base, _, _, size = struct.unpack_from('<Q3I', record)
+    elif chosen:
+        base = (chosen.cell('atag,videolfb-fb_base_h', 0) << 32) | chosen.cell('atag,videolfb-fb_base_l', 0)
+        size = chosen.cell('atag,videolfb-vramSize', 0)
+    else:
+        return None
+    return (base, size) if base else None
+
+
 def cpus(root: fdt.Node) -> dict:
     node = root.find('/cpus')
     if node is None:
@@ -71,7 +105,11 @@ def cpus(root: fdt.Node) -> dict:
     small = sum(1 << i for i, cap in enumerate(capacities) if cap and cap == lowest and cap != max(capacities))
     ids = [c.cells('reg')[-1] if c.cells('reg') else 0 for c in cores]
     shift = 8 if any(i & 0xff00 for i in ids) and not any(i & 0xff for i in ids) else 0
-    out = {'cores': len(cores), 'core_shift': shift}
+    out = {'cores': len(cores)}
+    if ids != [i << shift for i in range(len(cores))] and all(c.cells('reg') for c in cores):
+        out['mpidrs'] = ids
+    else:
+        out['core_shift'] = shift
     if small:
         out['small_cores'] = small
     # (the psci node is at the top in Linux's trees and under /soc or elsewhere in some vendors')
@@ -99,7 +137,51 @@ def reserved(root: fdt.Node, regs) -> list[tuple[str, int, int]]:
         for base, size in regs.get(f'/reserved-memory/{child.name}', [])[:1]:
             if size:
                 out.append((child.string('label') or child.name.split('@', 1)[0], base, size))
+    # (Qualcomm's trees from before /reserved-memory, the LK phones' of Linux 3.10: pairs of cells in a node of any name,
+    # and the memory node's children. OpenDuet.c, read_tree, reads the same)
+    for path, node in root.walk():
+        for prop in ('qcom,memblock-remove', 'qcom,memblock-reserve'):
+            cells = node.cells(prop)
+            out += [(node.name.split('@', 1)[0], base, size) for base, size in zip(cells[::2], cells[1::2]) if size]
+        if path.count('/') == 2 and path.startswith('/memory'):
+            out += [(node.string('label') or node.name.split('@', 1)[0], base, size)
+                    for base, size in regs.get(path, []) if base and size]
     return sorted(out, key=lambda r: r[1])
+
+
+def ram(root: fdt.Node, regs) -> list[tuple[int, int]]:
+    """The RAM the tree says there is, as (base, end), ranges that meet made one. Empty for a tree the bootloader has not
+    filled in (a stock image's)."""
+    found = sorted((base, base + size) for path, pairs in regs.items()
+                   if path.count('/') == 1 and path.startswith('/memory') for base, size in pairs if size)
+    out: list[tuple[int, int]] = []
+    for base, end in found:
+        if out and base <= out[-1][1]:
+            out[-1] = (out[-1][0], max(end, out[-1][1]))
+        else:
+            out.append((base, end))
+    return out
+
+
+def payload_room(root: fdt.Node, regs, base: int = 0xF0000000, size: int = 0x04000000) -> str:
+    """Why the payload cannot go to BASE on the phone of this tree, or ''."""
+    there = ram(root, regs)
+    if there and not any(b <= base and base + size <= e for b, e in there):
+        return 'the phone has no RAM there (it has ' + ', '.join(f'{b:#x} to {e:#x}' for b, e in there) + ')'
+    for name, b, s in reserved(root, regs):
+        if b < base + size and b + s > base:
+            return f'the phone reserves it ({name})'
+    return ''
+
+
+def atomics(cpuinfo: str) -> bool | None:
+    """Whether every core has ARMv8.1's atomic instructions, which the kernel is built with. None: not told (an empty
+    file, or a 32-bit Android's, which lists the features of 32-bit programs)."""
+    features = [line.split(':', 1)[1].split() for line in cpuinfo.splitlines()
+                if line.startswith('Features') and ':' in line]
+    if not features or not all('asimd' in f for f in features):
+        return None
+    return all('atomics' in f for f in features)
 
 
 # --- the profile -----------------------------------------------------------------------------
@@ -125,7 +207,7 @@ def profile(dump: Path) -> dict:
     regs = regs_by_path(root) if root else {}
     compatible = root.compatible() if root else []
     msm = root.cell('qcom,msm-id') if root else None
-    name = slug(props.get('ro.product.vendor.device') or props.get('ro.product.device', ''))
+    name = codename(props)
     soc, soc_from = socs.identify(props, compatible, msm)
     p = {
         'codename': name,
@@ -137,7 +219,8 @@ def profile(dump: Path) -> dict:
         'fingerprint': props.get('ro.build.fingerprint', ''),
         'qualcomm': socs.is_qualcomm(props, compatible),
         'vendor': socs.vendor(props, compatible),
-        'soc': soc, 'soc_from': soc_from, 'soc_name': socs.NAMES.get(soc or '', ''),
+        'soc': soc, 'soc_from': soc_from,
+        'soc_name': socs.NAMES.get(soc or '', '') or (props.get('ro.soc.model', '') if soc and socs.vendor(props, compatible) in socs.TESTED else ''),
         'msm_id': msm,
         'root_dump': bool(manifest.get('root')),
         'boot': {'slot': props.get('ro.boot.slot_suffix', ''), 'ab': props.get('ro.build.ab_update') == 'true',
@@ -146,6 +229,8 @@ def profile(dump: Path) -> dict:
                  'dynamic_partitions': props.get('ro.boot.dynamic_partitions') == 'true'},
         'display': {}, 'memory': {}, 'cpus': cpus(root) if root else {}, 'blocks': {}, 'files': {},
     }
+    if name == 'sapphire' and soc == 'sm6225':
+        p['soc_name'] = 'Snapdragon 685 (SM6225-AD)'
     # What the bootloader itself told the kernel (/chosen/bootargs, set by ABL) outweighs Android's properties, which
     # ROMs and root modules rewrite to pass integrity checks: orange means unlocked, whatever getprop says.
     chosen = (root.child('chosen') or fdt.Node()).string('bootargs') if root else ''
@@ -180,20 +265,31 @@ def profile(dump: Path) -> dict:
         p['boot']['header_version'] = bootimg.header_version(header.read_bytes())
         p['boot']['page'] = bootimg.stock_page(header.read_bytes())
         p['boot']['os_version'] = bootimg.stock_os_version(header.read_bytes()) or p['boot']['os_version']
+    with_header(p, header.read_bytes() if header.is_file() else b'', partition_names(dump))
     if (dump / 'display.json').is_file():
         p['display'].update(json.loads((dump / 'display.json').read_text()))
     if root:
-        found = splash(root, regs)
+        found, found_in = mediatek_screen(root), 'what LK told the kernel (/chosen, atag,videolfb)'
+        if found is None:
+            found, found_in = splash(root, regs), 'the device tree\'s splash region'
         if found:
             p['display']['framebuffer'] = found[0]
             p['display']['framebuffer_size'] = found[1]
-            p['display']['framebuffer_from'] = 'the device tree\'s splash region'
-        for key, patterns in (('gic', [r'arm,gic-v3']), ('ufs', [r'qcom,ufshc', r'qcom,.*-ufshc']),
+            p['display']['framebuffer_from'] = found_in
+        if p['vendor'] == socs.MEDIATEK and p['display'].get('width'):
+            p['display']['stride'] = lk.mtk_line(p['display']['width'])
+        for key, patterns in (('gic', [r'arm,gic-v3']),
+                              ('gic_v2', [r'arm,gic-400', r'arm,cortex-a\d+-gic', r'qcom,msm-qgic2']),
+                              ('ufs', [r'qcom,ufshc', r'qcom,.*-ufshc', r'mediatek,ufshci', r'mediatek,.*-ufshci']),
                               ('dsi0', [r'qcom,dsi-ctrl-hw-v.*', r'qcom,mdss-dsi-ctrl.*'])):
             hit = first_compatible(root, regs, patterns)
             if hit:
                 p['blocks'][key] = [r[0] for r in hit[1][:2]]
         p['model_tree'] = root.string('model')
+        held = json.loads((dump / 'usb.json').read_text()) if (dump / 'usb.json').is_file() else []
+        p['usb'] = OcUsbLib.driver(root, regs, held)
+        if p['vendor'] == socs.MEDIATEK:
+            p['display']['layers'] = OcUsbLib.layers(root, regs)
         soc_node = root.find('/soc')
         spans = [(a, s) for path, rs in regs.items() if path.startswith('/soc/') and path.count('/') == 2
                  for a, s in rs if 0 < a < 0x40000000 and s]
@@ -202,6 +298,8 @@ def profile(dump: Path) -> dict:
             hi = (max(a + s for a, s in spans) + 0xFFFFF) & ~0xFFFFF
             p['io_span'] = [max(lo, 0x100000), min(hi, 0x40000000)]
         del soc_node
+    cpuinfo = (dump / 'proc/cpuinfo').read_text() if (dump / 'proc/cpuinfo').is_file() else ''
+    p['cpus']['atomics'] = atomics(cpuinfo)
     cmdline = (dump / 'proc/cmdline').read_text() if (dump / 'proc/cmdline').is_file() else ''
     match = re.search(r'msm_drm\.dsi_display0=([^\s:]+)', cmdline)
     if match:
@@ -211,7 +309,7 @@ def profile(dump: Path) -> dict:
     if match:
         p['memory']['total'] = int(match.group(1)) * 1024
     entry = dict(known(name))
-    manifest_dev = hakios_lib.device_manifest(hakios_lib.find(None), name)
+    manifest_dev = darwin_lib.device_manifest(darwin_lib.find(None), name)
     if manifest_dev:
         for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple'):
             if k in manifest_dev and (k not in entry or k in ('bootargs', 'display', 'boot')):
@@ -230,13 +328,42 @@ def profile(dump: Path) -> dict:
     firmware = dump / 'firmware'
     p['files']['firmware'] = sum(1 for f in firmware.rglob('*') if f.is_file()) if firmware.is_dir() else 0
     p['files']['stock_dtb'] = (dump / 'dtb/stock.dtb').is_file()
-    # where HackiOS's loader looks for its payload: free RAM on the phone? (the tree's reserved regions)
+    # where Darwin's loader looks for its payload: free RAM on the phone? (the tree's reserved regions)
     p['payload_free'] = None
     if root:
-        rsv = reserved(root, regs)
-        p['payload_free'] = not any(b < 0xF4000000 and b + s > 0xF0000000 for _, b, s in rsv)
+        p['payload_taken'] = payload_room(root, regs)
+        p['payload_free'] = not p['payload_taken']
     p['files']['stock_lk'] = sorted(f.name for f in (dump / 'bootloader').glob('*.img')) if (dump / 'bootloader').is_dir() else []
     return p
+
+
+def partition_names(dump: Path) -> list[str]:
+    try:
+        return list(json.loads((dump / 'partitions.json').read_text()))
+    except (OSError, ValueError):
+        return []
+
+
+def with_header(p: dict, header: bytes, partitions: list[str]):
+    """P with its bootloader, LK or ABL; and, for LK, what its boot images say that LK goes by (OcLkLib)."""
+    boot = p['boot']
+    boot['bootloader'], boot['bootloader_from'] = lk.bootloader_of(p['vendor'], p['soc'], partitions,
+                                                                   lk.dt_size_of(header))
+    if boot['bootloader'] != lk.LK or header[:8] != b'ANDROID!':
+        return
+    boot['addresses'] = lk.addresses_of(header)._asdict()
+    page = bootimg.stock_page(header)
+    boot['mediatek_header'] = bool(page) and header[page:page + 4] == lk.MTK_MAGIC
+    boot['cmdline'] = lk.boot_words(bootimg.header_of(header)['cmdline']) if len(header) >= 1660 else ''
+
+
+NO_PLATFORM = {
+    socs.MEDIATEK: 'Darwin\'s kernel has no MediaTek platform yet: its drivers and boot path are Qualcomm\'s. The UEFI is '
+                   'made for it (opencore recovery); this dump, the board draft and the firmware are the start of the rest',
+    'samsung': 'Darwin\'s kernel has no Exynos platform yet. This dump and this report are a tester\'s: send REPORT.md',
+    'google': 'Darwin\'s kernel has no Tensor platform yet (a Pixel\'s bootloader has `fastboot boot`). This dump and '
+              'this report are a tester\'s: send REPORT.md. A Pixel before the 6 has a Snapdragon, and boots as any',
+}
 
 
 def checklist(p: dict, efi: Path | None = None) -> list[tuple[str, str, str]]:
@@ -246,34 +373,42 @@ def checklist(p: dict, efi: Path | None = None) -> list[tuple[str, str, str]]:
     def add(ok, what, how, hard=True):
         rows.append(('ok' if ok else 'MISSING' if hard else 'NOTE', what, '' if ok else how))
     vendor = p.get('vendor')
-    add(vendor in socs.SUPPORTED, f'a chip HackiOS boots ({vendor or "unknown"})',
-        'HackiOS\'s kernel has no MediaTek platform yet: its loader, drivers and boot path are Qualcomm\'s. This dump, the '
-        'board draft and the firmware are the start of one' if vendor == socs.MEDIATEK else
-        'HackiOS boots Qualcomm Snapdragon phones; MediaTek is dumped and drafted, other chips are not')
+    add(vendor in socs.SUPPORTED, f'a chip Darwin boots ({vendor or "unknown"})', NO_PLATFORM.get(vendor,
+        'Darwin boots Qualcomm Snapdragon phones; MediaTek, Exynos and Tensor are dumped and drafted, other chips are not'))
     add(bool(p['soc']), f'the chip is known ({p["soc"] or "?"})', p['soc_from'])
     if p['maker'].lower() == 'samsung':
         add(False, 'fastboot boot', 'Samsung\'s bootloader has no fastboot (Download mode, Odin): a boot image there is '
             'flashed into the boot partition, which OpenCore never does')
+    # (phones from before Android 7 or so have no property for it: not known is not locked)
     add(p['boot']['unlocked'] is True, 'an unlocked bootloader',
-        'Android reports it locked. Check in fastboot ("fastboot getvar unlocked"); unlocking is done with the '
-        'maker\'s tool, erases the phone, and is your decision')
-    add(bool(p['cpus']), 'the device tree', 'dump again with root (opencore dump --root)')
+        ('Android reports it locked' if p['boot']['unlocked'] is False else 'Android does not say') +
+        '. Check in fastboot ("fastboot getvar unlocked", "fastboot oem device-info"); unlocking is done with the '
+        'maker\'s tool, erases the phone, and is your decision', hard=p['boot']['unlocked'] is False)
+    add(bool(p['cpus'].get('cores')), 'the device tree', 'dump again with root (opencore dump --root)')
     add('framebuffer' in p['display'], 'the framebuffer\'s address (the loader knows the phone by it)',
         'the device tree had no splash region: dump with root, or read it from the loader\'s first line')
+    # (what the kernel is built for: an LK phone starts OpenDuet and the loader, and its chip is mostly older than this)
+    if p['cpus'].get('atomics') is not None:
+        add(p['cpus']['atomics'], 'an ARMv8.2 processor (atomic instructions)',
+            'the cores are ARMv8.0: OpenDuet and the loader run on them, Darwin\'s kernel does not')
+    if p['blocks'].get('gic') or p['blocks'].get('gic_v2'):
+        add(bool(p['blocks'].get('gic')), 'a GICv3 interrupt controller',
+            'the phone has a GICv2: Darwin\'s kernel has no driver for it')
     if vendor == socs.MEDIATEK:
         add(bool(p['files'].get('stock_lk')), 'the stock bootloader (lk) read', 'dump with root (opencore dump --root)',
             hard=False)
-    add(p['files'].get('stock_dtb'), 'the phone\'s own device trees, from its boot image (ABL needs them)',
-        'dump with root (opencore dump --root); without them the live tree is sent, which ABL may refuse', hard=False)
+    add(p['files'].get('stock_dtb'), f'the phone\'s own device trees, from its boot image ({p["boot"].get("bootloader", lk.ABL)} needs them)',
+        'dump with root (opencore dump --root); without them the live tree is sent, which the bootloader may refuse',
+        hard=False)
     if (p['boot'].get('header_version') or 0) >= 3:
         add(bool(p['boot'].get('avb')), 'the stock boot image\'s AVB footer (a Pixel\'s bootloader reads the OS '
             'version from it)', 'dump with root, or copy the stock boot.img to DUMP/boot/boot.img', hard=False)
     add(p.get('payload_free') is not False, 'free RAM at 0xF0000000 for the payload (where the loader looks)',
-        'the phone reserves it: HackiOS\'s loader must be built with another PAYLOAD_BASE')
+        f'{p.get("payload_taken") or "it is taken"}: Darwin\'s loader must be built with another PAYLOAD_BASE')
     add(p['files']['firmware'] > 0, 'the phone\'s firmware (GPU, Wi-Fi, sound)', 'the dump has none', hard=False)
     if efi is not None:
-        for path, what, how in (('BOOT/BOOTAA64.EFI', 'the loader', 'HackiOS: arch/arm64/boot/build.sh, or --loader FILE'),
-                                ('OC/Kernel/kernel', 'the kernel', 'HackiOS: kernel/build.sh, or --kernel FILE'),
+        for path, what, how in (('BOOT/BOOTAA64.EFI', 'the loader', 'Darwin: arch/arm64/boot/build.sh, or --loader FILE'),
+                                ('OC/Kernel/kernel', 'the kernel', 'Darwin: kernel/build.sh, or --kernel FILE'),
                                 ('OC/UEFI/OpenDuet.bin', 'OpenDuet, the UEFI OpenCore boots it with',
                                  'opencore build makes it: brew install llvm lld / sudo apt install clang lld llvm'),
                                 ('OC/UEFI/device-tree.dtb', 'the device tree for the boot image', 'opencore build writes it')):
@@ -304,12 +439,12 @@ def portable_bootargs(soc: str | None, cpus_info: dict, entry: dict) -> list[str
     return args
 
 
-def profile_from_product(codename: str, hakios: Path | None = None, soc_override: str | None = None) -> dict:
+def profile_from_product(codename: str, darwin: Path | None = None, soc_override: str | None = None) -> dict:
     """Synthesize a portable OpenCore profile from device/*/<codename>/product.json, Devices.json, or an explicit SoC."""
     name = slug(codename)
-    hakios = hakios_lib.find(hakios)
+    darwin = darwin_lib.find(darwin)
     entry = dict(known(name))
-    manifest_dev = hakios_lib.device_manifest(hakios, name)
+    manifest_dev = darwin_lib.device_manifest(darwin, name)
     for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple'):
         if k in manifest_dev:
             entry[k] = manifest_dev[k]
@@ -339,6 +474,12 @@ def profile_from_product(codename: str, hakios: Path | None = None, soc_override
         'os_version': boot_meta.get('os_version', 0),
         'avb': boot_meta.get('avb'),
     }
+    if boot_meta.get('bootloader'):
+        boot['bootloader'], boot['bootloader_from'] = boot_meta['bootloader'], 'device product manifest'
+    else:
+        boot['bootloader'], boot['bootloader_from'] = lk.bootloader_of(socs.QUALCOMM, soc)
+    if boot['bootloader'] == lk.LK and 'header_version' not in boot_meta:
+        boot['header_version'] = 0
     cores = entry.get('cpus') or 8
     cpus_info = {'cores': cores, 'core_shift': 0, 'psci': 'smc'}
     return {

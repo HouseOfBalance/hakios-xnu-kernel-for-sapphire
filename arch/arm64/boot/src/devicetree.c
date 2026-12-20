@@ -102,10 +102,15 @@ dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_
  */
 static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
 
+static const char *dt_product_name;       /* one's own, in place of the identity's (unit.c: unit_name=) */
+
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
 {
 	for (uint32_t i = 0; i < count; i++) {
+		if (str_eq(props[i].name, "product-name") && dt_product_name != NULL) {
+			continue;
+		}
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
 			dt_prop(w, props[i].name, "sRGB", 5);
 			continue;

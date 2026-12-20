@@ -5,7 +5,7 @@
     OC/
       config.plist                how the phone boots (Docs/Configuration.md)
       DeviceTree/                 the phone's device package: board.dts, soc.dtsi, README.md (OpenCore: ACPI/)
-      Kernel/kernel               the HackiOS kernel
+      Kernel/kernel               the Darwin kernel
       RamDisk/                    root.img, the RAM disk with OpenCore's launchd (picker, shell), and that launchd
       Tools/startup.sh            commands the phone runs at every start (OpenCore: Tools/)
       Firmware/fw-*/              the phone's own firmware, by part
@@ -23,12 +23,12 @@ import subprocess
 from pathlib import Path
 
 from Library import __version__
-from Library import OcBoardLib, OcDuetLib, OcProfileLib, OcRamDiskLib
+from Library import OcBoardLib, OcDuetLib, OcLkLib, OcProfileLib, OcRamDiskLib, OcSmbiosLib, OcSocLib
 from Library import OcBootImageLib as OcBootImage
 from Library import OcConfigurationLib as C
-from Library.OcHakiosLib import find, first, parts, python312
+from Library.OcDarwinLib import find, first, parts, python312
 
-# OC/Firmware's folders, by what the files are called (HackiOS's own names for them)
+# OC/Firmware's folders, by what the files are called (Darwin's own names for them)
 FIRMWARE_GROUPS = (
     ('fw-gpu', 'GPU', r'^(a[5-8]\d\d|gen7|gmu)_.*|.*zap\.(mdt|b\d\d)$'),
     ('fw-wifi', 'Wi-Fi', r'^(wpss|wlan|qca6390|wcn|amss|m3)[._].*|^bdwlan.*|^regdb\.bin$|^board.*\.bin$'
@@ -78,9 +78,23 @@ def group_firmware(dump: Path, target: Path) -> list[dict]:
 def header_version(p: dict) -> int:
     """The boot image header for fastboot boot: the phone's own when it is 0 to 2; else 1, with the trees appended to the
     kernel -- what ABLs of every generation take from fastboot boot (a POCO X5 Pro's, whose own boot image is newer,
-    boots it). 3 and 4 are made too, for an ABL that will take nothing older (Booter > Fastboot > HeaderVersion)."""
+    boots it). 3 and 4 are made too, for an ABL that will take nothing older (Booter > Fastboot > HeaderVersion).
+    MediaTek's newer LKs: the phone's own, whichever (3 and 4: the trees are vendor_boot's, as the phone has them).
+    LK: 0 when not known, since an older one reads a version as the size of a device tree table (OcLkLib)."""
     found = p['boot'].get('header_version')
-    return found if found in (0, 1, 2) else 1
+    if found in (3, 4) and p.get('vendor') == OcSocLib.MEDIATEK:
+        return found
+    return found if found in (0, 1, 2) else 0 if p['boot'].get('bootloader') == OcLkLib.LK else 1
+
+
+def lk_of(p: dict) -> dict:
+    """The keys of Booter > Fastboot an LK phone has and an ABL one has not."""
+    boot = p['boot']
+    if boot.get('bootloader') != OcLkLib.LK:
+        return {}
+    stock = boot.get('addresses') or {}
+    return {'Bootloader': OcLkLib.LK, 'MediaTekHeader': bool(boot.get('mediatek_header')),
+            'Addresses': {'Kernel': stock.get('kernel', 0), 'RamDisk': stock.get('ramdisk', 0), 'Tags': stock.get('tags', 0)}}
 
 
 def avb_of(p: dict) -> dict:
@@ -98,19 +112,22 @@ def make_config(p: dict, args: list[str], dtb_from: str, firmware: list[dict], r
     return {
         'Booter': {
             'Fastboot': {'Product': p['codename'], 'HeaderVersion': header_version(p), 'OsVersion': p['boot']['os_version'],
-                         'Cmdline': OcBootImage.CMDLINE, 'PageSize': p['boot'].get('page') or OcBootImage.PAGE,
-                         'Avb': avb_of(p)},
+                         'Cmdline': ' '.join(filter(None, (OcBootImage.CMDLINE, p['boot'].get('cmdline')))),
+                         'PageSize': p['boot'].get('page') or OcBootImage.PAGE, **lk_of(p), 'Avb': avb_of(p)},
             'Loader': {'Path': C.LOADER, 'FramebufferBase': p['display'].get('framebuffer', 0)},
         },
         'DeviceTree': {'Board': f'{C.DEVICE_TREE}/board.dts', 'SoC': f'{C.DEVICE_TREE}/soc.dtsi'},
         'Kernel': {'Path': C.KERNEL, 'RamDisk': C.RAMDISK, 'RootImage': C.DARWIN_ROOT, 'Identity': C.IDENTITY,
-                   'Resident': C.RESIDENT if resident else '',
+                   'Resident': C.RESIDENT if resident else '', 'ImportBoard': True,
                    'Firmware': firmware},
         'Misc': {
             'Boot': {'PickerMode': 'Builtin', 'ShowPicker': True, 'Timeout': 5, 'HideAuxiliary': False,
                      **({'Screen': {'Columns': screen[0], 'Rows': screen[1]}} if screen else {})},
             'Debug': {'Logs': C.LOGS, 'ReturnAfter': 0},
-            'Security': {'AllowFlashWrite': False},
+            # the one write to the phone's storage there is (ufs_write=1: the data volume past the system image) is on when the
+            # arguments ask for it, as `configure --save-data` does; OcConfigurationLib still refuses it without var_apfs=1
+            # and root_apfs=
+            'Security': {'AllowFlashWrite': any(a.startswith('ufs_write=') and a != 'ufs_write=0' for a in args)},
             'Tools': [{'Comment': 'Commands run at every start', 'Enabled': True, 'Path': C.STARTUP}],
         },
         'NVRAM': {'Add': {C.APPLE_GUID: {'boot-args': ' '.join(args)}}},
@@ -123,10 +140,21 @@ def make_config(p: dict, args: list[str], dtb_from: str, firmware: list[dict], r
         },
         'UEFI': {'Driver': C.DUET, 'DeviceTree': C.BOOT_DTB, 'DeviceTreeFrom': dtb_from, 'PayloadBase': C.PAYLOAD_BASE,
                  'Output': {'Width': p['display'].get('width', 0), 'Height': p['display'].get('height', 0),
-                            'Stride': p['display'].get('width', 0)}},
+                            'Stride': p['display'].get('stride') or p['display'].get('width', 0),
+                            **({'Layers': p['display']['layers']} if p['display'].get('layers') else {})},
+                 **usb_of(p)},
         '#Generated': {'Version': __version__, 'Made': datetime.datetime.now().isoformat(timespec='seconds'),
                        'Files': {}},
     }
+
+
+def usb_of(p: dict) -> dict:
+    """UEFI > Usb: the driver put together for the phone's own controller, where OpenDuet can run it."""
+    usb = p.get('usb') or {}
+    if not usb.get('controller'):
+        return {}
+    behind = {'Iommu': usb['iommu'], 'Stream': usb['stream']} if usb.get('iommu') else {}
+    return {'Usb': {'Controller': usb['controller'], 'Base': usb['base'], **behind, 'Steps': usb['steps']}}
 
 
 def made_config_of(made: dict) -> dict:
@@ -134,11 +162,11 @@ def made_config_of(made: dict) -> dict:
     return {k: v for k, v in made.items() if k != '#Generated'}
 
 
-def defconfig_args(hakios: Path | None, name: str | None) -> list[str]:
-    """Read kernel boot-args from hakios/arch/arm64/configs/<NAME>_defconfig via tools/defconfig.py."""
-    if not hakios or not name:
+def defconfig_args(darwin: Path | None, name: str | None) -> list[str]:
+    """Read kernel boot-args from darwin/arch/arm64/configs/<NAME>_defconfig via tools/defconfig.py."""
+    if not darwin or not name:
         return []
-    tool = hakios / 'tools/defconfig.py'
+    tool = darwin / 'tools/defconfig.py'
     if not tool.is_file():
         raise BuildError(f'missing defconfig tool: {tool}')
     py = python312() or 'python3'
@@ -148,7 +176,7 @@ def defconfig_args(hakios: Path | None, name: str | None) -> list[str]:
     return done.stdout.strip().split()
 
 
-def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path | None = None, loader: Path | None = None,
+def build(dump: Path | None, out: Path, darwin: Path | None = None, kernel: Path | None = None, loader: Path | None = None,
           dtb: Path | None = None, root_image: Path | None = None, identity: Path | None = None,
           args: list[str] | None = None, say=print, resident: Path | None = None,
           defconfig: str | None = None, profile_data: dict | None = None) -> Path:
@@ -158,21 +186,21 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
     efi = out / 'EFI'
     if (efi / C.OLD_CONFIG).is_file():
         # (OpenCore 0.1's folder: made again in the new layout, its logs kept)
-        for log in sorted((efi / 'HAKIOS/Logs').glob('*')):
+        for log in sorted((efi / 'DARWIN/Logs').glob('*')):
             if log.is_file():
                 place(log, efi / C.LOGS / log.name)
-        for old in ('HAKIOS', 'UEFI'):
+        for old in ('DARWIN', 'UEFI'):
             shutil.rmtree(efi / old, ignore_errors=True)
     efi.mkdir(parents=True, exist_ok=True)
-    hakios = find(hakios)
-    have = parts(hakios, p['codename'])
+    darwin = find(darwin)
+    have = parts(darwin, p['codename'])
     have.update({k: v for k, v in (('kernel', kernel), ('loader', loader)) if v})
     # the device trees in the boot image, which ABL picks the phone's from: the stock boot image's (dump --root), or
-    # the ones a HackiOS port keeps, or else the live tree (overlays already on it: ABL may refuse it)
+    # the ones a Darwin port keeps, or else the live tree (overlays already on it: ABL may refuse it)
     stock_dtb = dump / 'dtb/stock.dtb' if dump else None
     live_dtb = dump / 'dtb/android.dtb' if dump else None
     for source, path in (('given', dtb), ('the stock boot image', stock_dtb),
-                         ('the HackiOS port', have.pop('device-tree.dtb', None)), ('live', live_dtb)):
+                         ('the Darwin port', have.pop('device-tree.dtb', None)), ('live', live_dtb)):
         if path and Path(path).is_file():
             dtb_from = source
             place(Path(path), efi / C.BOOT_DTB)
@@ -185,7 +213,9 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
         place(have['kernel'], efi / C.KERNEL)
     # OpenDuet: built from Platform/OpenDuet (made again when its sources are newer)
     duet = efi / C.DUET
-    if not duet.is_file() or duet.stat().st_mtime < OcDuetLib.newest_source():
+    if darwin and (darwin / 'prebuilt/OpenDuet').is_file():        # (a release kit's: no compiler is needed)
+        place(darwin / 'prebuilt/OpenDuet', duet)
+    elif not duet.is_file() or duet.stat().st_mtime < OcDuetLib.newest_source():
         try:
             OcDuetLib.build(duet)
             say(f'  OpenDuet built: {duet}')
@@ -204,7 +234,7 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
         (efi / C.STARTUP).write_text(OcRamDiskLib.STARTUP)
     (efi / C.LOGS).mkdir(parents=True, exist_ok=True)
     # Combine portable Snapdragon defaults, board/product args, optional --defconfig, and explicit --arg overrides.
-    dc_args = defconfig_args(hakios, defconfig)
+    dc_args = defconfig_args(darwin, defconfig)
     base_args = p.get('portable_bootargs') or (C.DEFAULT_ARGS + p['known'].get('bootargs', []))
     board_args = C.arguments(list(base_args) + dc_args + list(args or []))
     cfg_args = C.arguments((list(base_args) if not args else list(C.DEFAULT_ARGS)) + dc_args + list(args or []))
@@ -212,7 +242,7 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
     package = [f'{C.DEVICE_TREE}/{name}' for name in ('board.dts', 'soc.dtsi')]
     hand = {path: (efi / path).read_bytes() for path in C.changed_by_hand(efi, package)}
     android_dts = dump / 'dtb/android.dts' if dump else None
-    OcBoardLib.make(p, hakios, android_dts, efi / C.DEVICE_TREE, board_args)
+    OcBoardLib.make(p, darwin, android_dts, efi / C.DEVICE_TREE, board_args)
     for path, text in hand.items():
         (efi / path).replace(efi / (path + '.made'))
         (efi / path).write_bytes(text)
@@ -221,6 +251,7 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
                   for path in package if (efi / path).is_file()}
     firmware = group_firmware(dump, efi / C.FIRMWARE) if dump else []
     made = make_config(p, cfg_args, dtb_from, firmware, (efi / C.RESIDENT).is_file())
+    made['Kernel']['Add'] = C.kernel_add(efi / C.DEVICE_TREE, p['codename'])
     config, kept = made, []
     if (efi / C.CONFIG).is_file():
         try:
@@ -228,52 +259,58 @@ def build(dump: Path | None, out: Path, hakios: Path | None = None, kernel: Path
             config, kept = C.merge(made, current, current.get('#Generated', {}).get('Config'))
         except C.ConfigError as error:
             say(f'  note: the config.plist there was not read ({error}); a new one is written')
+    config['Kernel']['Add'] = C.with_new_switches(config['Kernel']['Add'], made['Kernel']['Add'])
     config['#Generated']['Config'] = made_config_of(made)
     config['#Generated']['MadeFiles'] = made_files
+    # (one identity per folder, as a PC's SMBIOS: made once, kept by every later build; not part of what a build makes)
+    generic = dict(config['PlatformInfo']['Generic'])
+    generic.setdefault('Seed', OcSmbiosLib.new_seed())
+    config['PlatformInfo'] = {**config['PlatformInfo'], 'Generic': generic}
+    kept = [path for path in kept if not path.endswith('Seed')]
     if kept:
         say('  kept as changed by hand: ' + ', '.join(kept))
     C.save(efi, config)
-    OcRamDiskLib.make(efi, hakios, say=say, search=False)      # (the checkout found above, or none: never another)
+    OcRamDiskLib.make(efi, darwin, say=say, search=False)      # (the checkout found above, or none: never another)
     C.refresh_files(efi)
     report = [f'# {p["maker"]} {p["marketname"] or p["model"]} (`{p["codename"]}`)', '',
               f'Chip: {p["soc"] or "unknown"} {p["soc_name"]} ({p["soc_from"]}). Android {p["android"]}.', '',
               '| State | What | How |', '| --- | --- | --- |']
     report += [f'| {s} | {w} | {h} |' for s, w, h in OcProfileLib.checklist(p, efi)]
     if unsorted:
-        # (what HackiOS has no name for yet stays in the dump: a port that needs one of them adds a group)
+        # (what Darwin has no name for yet stays in the dump: a port that needs one of them adds a group)
         folders: dict[str, int] = {}
         for name in unsorted:
             folder = name.rsplit('/', 1)[0] if '/' in name else '.'
             folders[folder] = folders.get(folder, 0) + 1
         report += ['', f'## Firmware not in OC/Firmware ({len(unsorted)} files)', '',
-                   'In no group HackiOS uses yet; they stay in the dump (`dump/firmware/`).', '',
+                   'In no group Darwin uses yet; they stay in the dump (`dump/firmware/`).', '',
                    '| Folder | Files |', '| --- | --- |']
         report += [f'| `{f}` | {n} |' for f, n in sorted(folders.items(), key=lambda kv: -kv[1])[:20]]
     (out / 'REPORT.md').write_text('\n'.join(report) + '\n')
     return efi
 
 
-def teach_hakios(efi: Path, hakios: Path, say=print) -> bool:
-    """A phone HackiOS has never seen: its package (EFI/OC/DeviceTree) brought into the HackiOS checkout with its own
+def teach_darwin(efi: Path, darwin: Path, say=print) -> bool:
+    """A phone Darwin has never seen: its package (EFI/OC/DeviceTree) brought into the Darwin checkout with its own
     tools/device.py, the kernel and the loader built again with it (so that they know the board), and both put into
     the EFI folder. Writes into the checkout only what device.py adds (arch/arm64/boot/dts/NAME, not tracked there)."""
     python = python312()
     bash = first('/opt/homebrew/bin/bash', '/usr/local/bin/bash', 'bash')
     package = efi / C.DEVICE_TREE
-    if not python or not bash or not (hakios / 'tools/device.py').is_file() or not (package / 'board.dts').is_file():
-        say('  note: the board was not added: Python 3.12, bash, a HackiOS checkout and EFI/OC/DeviceTree are needed')
+    if not python or not bash or not (darwin / 'tools/device.py').is_file() or not (package / 'board.dts').is_file():
+        say('  note: the board was not added: Python 3.12, bash, a Darwin checkout and EFI/OC/DeviceTree are needed')
         return False
-    steps = ((f'adding the package to {hakios}', [python, 'tools/device.py', 'add', '--from', str(package)]),
+    steps = ((f'adding the package to {darwin}', [python, 'tools/device.py', 'add', '--from', str(package)]),
              ('building the kernel', [bash, 'kernel/build.sh']),
              ('building the loader', [bash, 'arch/arm64/boot/build.sh']))
     for what, command in steps:
         say(f'  {what}')
-        done = subprocess.run(command, cwd=hakios, capture_output=True, text=True)
+        done = subprocess.run(command, cwd=darwin, capture_output=True, text=True)
         if done.returncode:
             say(f'  {what} failed:\n' + (done.stderr or done.stdout)[-1500:])
             return False
     for key, target in (('loader', C.LOADER), ('kernel', C.KERNEL)):
-        built = parts(hakios, '').get(key)
+        built = parts(darwin, '').get(key)
         if built:
             place(built, efi / target)
     C.refresh_files(efi)

@@ -1,4 +1,4 @@
-"""HackiOS OpenCore: the phone's EFI folder for HackiOS, made from the phone itself, as OpenCore's is for a Mac.
+"""Darwin OpenCore: the phone's EFI folder for Darwin, made from the phone itself, as OpenCore's is for a Mac.
 
   OpenCore.py        the commands (opencore --help)
   OpenCoreBuild.py   opencore build: the EFI folder from a dump

@@ -12,7 +12,7 @@ config IOKIT_SURFACE
 	  IOSurface (MiniIOSurface.cpp).
 
 config IOKIT_GPU
-	def_bool ADRENO_A6XX
+	def_bool ADRENO_A6XX && !SAPPHIRE_RAM_ONLY
 	help
 	  The GPU for user space, as Mesa's freedreno speaks to Linux's msm driver (BoardGPU.cpp): there when the GPU's
 	  driver is.
@@ -28,7 +28,7 @@ config IOKIT_KEYSTORE
 	  AppleKeyStore for a device without a passcode (MiniAppleKeyStore.cpp).
 
 config IOKIT_MEDIA
-	def_bool QCOM_UFS
+	def_bool QCOM_UFS && !SAPPHIRE_RAM_ONLY
 	help
 	  An IOMedia "disk0" the size of the port's partition, for Settings' capacity (BoardMedia.cpp, published by the
 	  storage's driver).

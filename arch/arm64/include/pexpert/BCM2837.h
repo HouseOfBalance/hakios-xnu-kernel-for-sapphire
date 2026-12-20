@@ -16,7 +16,12 @@
  * application in front: the home screen's pages 46 frames a second against 69 on the A78s alone, Settings' list 56
  * against 86 (cpus=7 against cpus=4, the display driver's fps lines, 25 November).
  */
+#ifdef XNU_ARMV80
+/* Edge requires CAS. Use symmetric Clutch with exclusive pairs. */
+#define __ARM_AMP__ 0
+#else
 #define __ARM_AMP__ 1
+#endif
 
 #define BCM2837
 #define BCM2837_BRINGUP
@@ -29,7 +34,9 @@
  * ARMv8.2: they set PSTATE.PAN on every exception entry, so the kernel must
  * know to lift it around user memory accesses.
  */
+#ifndef XNU_ARMV80
 #define __ARM_PAN_AVAILABLE__     1
+#endif
 
 #define __ARM_ARCH__              8
 #define __ARM_VMSA__              8

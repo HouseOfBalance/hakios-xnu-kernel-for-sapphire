@@ -1,0 +1,16 @@
+{
+  "family": "sm6xxx",
+  "soc": "sm6225",
+  "marketing_name": "Qualcomm Snapdragon 685 (SM6225-AD, Khaje)",
+  "gpu": "Adreno 610",
+  "cpus": 8,
+  "default_defconfig": "sapphire",
+  "bootargs": [
+    "-v",
+    "console_screen=1",
+    "console_scale=2",
+    "ufs=0",
+    "gpu=0",
+    "thermal=0"
+  ]
+}

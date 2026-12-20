@@ -157,10 +157,20 @@ darwin_geni_i2c_one(struct darwin_geni_i2c *i2c, const struct darwin_geni_i2c_ms
 			break;
 		}
 		if (m->read) {
-			for (uint32_t words = darwin_geni_se_rd(se, GENI_SE_RX_FIFO_STATUS) & 0x01ffffff; words > 0; words--) {
+			/* A 61-byte short read occupies as many words as a 62-byte
+			 * report. Honor the final byte count before publishing data. */
+			uint32_t fifo = darwin_geni_se_rd(se, GENI_SE_RX_FIFO_STATUS);
+			uint32_t words = fifo & 0x01ffffff;
+			unsigned last_bytes = (fifo >> 31) ? (fifo >> 28) & 7 : 0;
+			if (words > se->rx_depth || last_bytes > 4) {
+				wrong = GENI_I2C_SAYS_LENGTH;
+				break;
+			}
+			for (; words > 0; words--) {
 				uint32_t word = darwin_geni_se_rd(se, GENI_SE_RX_FIFO);
+				unsigned valid = words == 1 && last_bytes ? last_bytes : 4;
 
-				for (unsigned j = 0; j < 4 && got < m->length; j++) {
+				for (unsigned j = 0; j < valid && got < m->length; j++) {
 					m->buf[got++] = (uint8_t)(word >> (8 * j));
 				}
 			}

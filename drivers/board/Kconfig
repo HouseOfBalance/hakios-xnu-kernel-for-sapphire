@@ -90,6 +90,7 @@ config QCOM_SMMU
 menu "Common to every Snapdragon"
 
 config QCOM_UFS
+	depends on !SAPPHIRE_RAM_ONLY
 	bool "The phone's storage (UFS): through the loader, or the kernel's own transfer list"
 	default y
 	select QCOM_GCC
@@ -202,6 +203,7 @@ config TOUCH_FT5X06
 	  I2C, driven by hand (board/ft5x06.c, the board's "touch-ft5x06" and touch-i2c { }). No firmware is uploaded.
 
 config ADRENO_A6XX
+	depends on !SAPPHIRE_RAM_ONLY
 	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
 	default y
 	select QCOM_GCC

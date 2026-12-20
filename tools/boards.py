@@ -36,12 +36,15 @@ The repository itself has the emulator's board and a template; phones are packag
 import argparse
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boarddata  # noqa: E402
 import boardfile  # noqa: E402
-from devicetree import compatibles, from_dts  # noqa: E402  (what a device tree says of a board: tools/devicetree.py)
+from devicetree import compatibles, dts_of, from_dts  # noqa: E402  (what a device tree says of a board: tools/devicetree.py)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICES = ROOT / 'arch/arm64/boot/dts'
@@ -53,6 +56,7 @@ BOARD_HEADER = ROOT / 'drivers/board/board.h'
 OUT = ROOT / 'build/boards'
 KERNEL_TABLE = 'board_table.h'   # the kernel's table (bsd/dev/board/board.c includes it)
 LOADER_TABLE = 'platforms.h'            # the loader's (arch/arm64/boot/src/platform.h includes it)
+FIELDS_TABLE = 'board_fields.h'  # where each member of a row lies (bsd/dev/board/opencore_import.c includes it)
 USER_TABLE = 'user_boards.h'          # user space's (darwin/userland/)
 # Where else device packages are looked for, besides arch/arm64/boot/dts/: the directories of --devices and of
 # DARWIN_DEVICES (as PATH is written). A package is DIR/NAME/board.dts with DIR/NAME/soc.dtsi.
@@ -89,7 +93,7 @@ SOC_SCHEMA = {
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
-                 'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
+                 'cores': (int, True), 'core_shift': (int, False), 'mpidrs': ([int], False), 'small_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -589,6 +593,11 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'nvm and firmware go with rampatch: the configuration is sent after the patch')
 
 
+def valid_mpidrs(ids, cores):
+    return (isinstance(ids, list) and len(ids) == cores and 1 <= len(ids) <= 8
+            and all(type(n) is int and 0 <= n <= 0xffffff for n in ids) and len(set(ids)) == cores)
+
+
 def load_soc(path, problems):
     """A package's soc.dtsi, checked; None when it cannot be read."""
     if not path.exists():
@@ -634,14 +643,14 @@ def load_soc(path, problems):
     return data
 
 
-def load(problems=None):
+def load(problems=None, files=None):
     """Every board and its SoC, checked. Returns (socs, boards), both by the board's name; problems are collected
-    or raised."""
+    or raised. FILES: these board files instead of the packages there are."""
     own = problems is None
     problems = Problems() if own else problems
     socs, boards = {}, {}
     known = features_of_header()
-    for path in board_files():
+    for path in (board_files() if files is None else files):
         rel = shown(path)
         try:
             data = boardfile.parse(path.read_text(), BOARD_SCHEMA)
@@ -878,9 +887,14 @@ def load(problems=None):
             elif soc['platform'].get('io_base') == 0:
                 problems.add(rel, 'soc.dtsi [platform]: io_base must not be 0 (XNU then takes the '
                                   'machine for one without a SoC)')
-        cores = soc.get('platform', {}).get('cores')
+        topology = soc.get('platform', {})
+        cores = topology.get('cores')
+        if cores and ('core_shift' in topology) == ('mpidrs' in topology):
+            problems.add(rel, 'platform needs exactly one of core-shift or mpidrs')
+        if 'mpidrs' in topology and not valid_mpidrs(topology['mpidrs'], cores):
+            problems.add(rel, 'mpidrs must give a unique 24-bit affinity for each core')
         if isinstance(cores, int) and not 1 <= cores <= 8:
-            # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and DARWIN_TREE's boards have eight)
+            # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and DARWIN's boards have eight)
             problems.add(rel, f'soc.dtsi [platform]: cores is {cores}: one to eight')
         groups = soc.get('cpufreq', {}).get('domain_cores', [])
         if groups and (not 1 <= len(groups) <= 4 or any(not 1 <= n <= 255 for n in groups)):
@@ -1271,10 +1285,13 @@ def platforms_text(socs, boards):
         fields += [f'.psci_hvc = {int(platform["psci"] == "hvc")}',
                    f'.log_other_cpu = {int(loader.get("log_other_cpu", False))}',
                    f'.uefi_charger = {int(loader.get("uefi_charger", False))}',
-                   f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
+                   f'.cores = {platform["cores"]}', f'.core_shift = {platform.get("core_shift", 0)}',
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        if 'mpidrs' in platform:
+            fields.append('.mpidrs = { ' + ', '.join(map(str, platform['mpidrs'])) + ' }')
+            fields.append('.explicit_ids = 1')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'
@@ -1322,7 +1339,70 @@ def user_boards_text(socs, boards):
 def generated(socs, boards):
     """What gen writes: {file name: text}."""
     return {KERNEL_TABLE: table_text(socs, boards), LOADER_TABLE: platforms_text(socs, boards),
-            USER_TABLE: user_boards_text(socs, boards)}
+            USER_TABLE: user_boards_text(socs, boards), FIELDS_TABLE: boarddata.fields_header(BOARD_HEADER.read_text())}
+
+
+# board.dts's features: <> or "a", "b" (over several lines too); a commented-out one starts with //
+FEATURES_PROPERTY = re.compile(r'^([ \t]*features\s*=\s*)(?:<\s*>|"[^"]*"(?:\s*,\s*"[^"]*")*)(\s*;)', re.M)
+
+
+def with_drivers(text, on, off):
+    """board.dts's TEXT with the features ON listed and those OFF not."""
+    match = FEATURES_PROPERTY.search(text)
+    if not match:
+        raise SystemExit('board.dts: no features = <>; line to switch drivers in')
+    listed = re.findall(r'"([^"]*)"', match.group(0))
+    wanted = [f for f in listed if f not in off] + [f for f in dict.fromkeys(on) if f not in listed and f not in off]
+    value = ', '.join(f'"{f}"' for f in wanted) or '<>'
+    return text[:match.start()] + match.group(1) + value + match.group(2) + text[match.end():]
+
+
+def package_in(directory, name, on=(), off=()):
+    """The package in DIRECTORY (board.dts, soc.dtsi) read as the board NAME, whatever packages are here, with the
+    drivers ON switched on and OFF off: (socs, boards), both by NAME. A SystemExit that says what is wrong with it."""
+    with tempfile.TemporaryDirectory() as work:
+        package = Path(work) / name
+        package.mkdir()
+        for file in ('board.dts', 'soc.dtsi'):
+            if not (Path(directory) / file).is_file():
+                raise SystemExit(f'{directory}: no {file}')
+            shutil.copy(Path(directory) / file, package / file)
+        if on or off:
+            (package / 'board.dts').write_text(with_drivers((package / 'board.dts').read_text(), on, off))
+        problems = Problems()
+        socs, found = load(problems, [package / 'board.dts'])
+        if problems or name not in found:
+            raise SystemExit('\n'.join(problems).replace(str(package), str(directory)) or f'{directory}: no board in it')
+        return socs, found
+
+
+def data_of_package(directory, name, on=(), off=()):
+    """The boot data of the package in DIRECTORY for the board NAME (package_in)."""
+    socs, found = package_in(directory, name, on, off)
+    missing = boarddata.platform_missing(socs[name])
+    if missing:
+        raise SystemExit(f'{directory}: soc.dtsi\'s platform {{ }} lacks {", ".join(missing)}: the loader cannot start '
+                         'the phone (Documentation/porting.md)')
+    return data_text(name, socs, found)
+
+
+def drivers_of_package(directory, name):
+    """The drivers the package in DIRECTORY can switch: [(feature, listed)]. Those it lists, and those it has all
+    they need for (listable)."""
+    socs, found = package_in(directory, name)
+    listed = found[name].get('features', [])
+    return [(feature, feature in listed) for _, feature in feature_bits()
+            if feature in listed or listable(feature, found[name], socs[name])]
+
+
+def data_text(name, socs, boards):
+    """One board as the boot data a built kernel and loader import (tools/boarddata.py): its row of the kernel's table
+    and the loader's platform, as text."""
+    table = table_text({name: socs[name]}, {name: boards[name]})
+    row = table.split('darwin_boards[] = {\n', 1)[1].split('\n};', 1)[0].rstrip().rstrip(',')
+    lines = [boarddata.MAGIC] + boarddata.loader_lines(name, boards[name], socs[name])
+    lines += boarddata.kernel_lines(BOARD_HEADER.read_text(), row, [feature for _, feature in feature_bits()])
+    return '\n'.join(lines) + '\n'
 
 
 def write_generated(out, socs, boards):
@@ -1532,15 +1612,18 @@ def soc_name_of(path):
 
 def tree_source(dts):
     """The text of a device tree's source, FILE of --dts; a SystemExit that says what to do when it is none: a file
-    that is not there, or the compiled tree as the phone gives it (/sys/firmware/fdt), which dtc turns into source."""
+    that is not there, or a damaged one. The compiled tree as the phone gives it (/sys/firmware/fdt, or the loader's
+    `adb exec-out tree`) is turned into source here."""
     try:
         data = Path(dts).read_bytes()
     except OSError as error:
         raise SystemExit(f'--dts {dts}: {error.strerror or error}: it is the phone\'s device tree as source '
                          '(Documentation/porting.md, "What you need from the phone")')
     if data[:4] == b'\xd0\x0d\xfe\xed':
-        raise SystemExit(f'--dts {dts} is a compiled device tree, and its source is what is read: '
-                         f'dtc -I dtb -O dts {dts} > phone.dts, then --dts phone.dts')
+        try:
+            return dts_of(data)
+        except (ValueError, IndexError) as error:
+            raise SystemExit(f'--dts {dts}: a compiled device tree that is cut short or damaged: {error}')
     return data.decode(errors='replace')
 
 
@@ -1636,7 +1719,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
         section(('The Wi-Fi radio on the SoC\'s own DSP, for the feature "wifi-wcn6750": the DSP\'s reserved memory is',
                  'from the tree,', 'with the radio\'s pins where the Bluetooth node names them (arch/arm64/boot/dts/_template/board.dts has the rest).'),
                 'wifi', [('radio_model', 0), ('dsp_memory', radio['dsp_memory']), ('dsp_memory_size', radio['dsp_memory_size'])] +
-                ([('pins', radio['pins'])] if 'pins' in radio else []), commented=True)
+                [(key, radio[key]) for key in ('pins', 'supplies', 'board_data', 'regdb') if key in radio], commented=True)
     out.end()
     board_path.parent.mkdir(parents=True)
     board_path.write_text(out.text())
@@ -1902,19 +1985,38 @@ def doctor_text(name, board, soc, mine, directory):
         note('README.md is the template\'s form still: say in it what works once something does')
 
     step('Step 2. The UEFI')
-    uefi = board.get('uefi')
-    if uefi:
-        ok(f'uefi {{ }}: fd-base {uefi["fd_base"]:#x}, fd-size {uefi["fd_size"]:#x}')
+    ram = name == 'sapphire'
+    if ram:
+        import json
+        package = ROOT / 'device/xiaomi/sapphire'
+        product = json.loads((package / 'product.json').read_text())
+        paths = ['build.config.sapphire', 'tools/ios/sapphire.sh', 'device/qcom/sm6225.json',
+                 'boot/opencore/Platform/OpenCore/Sapphire.py', 'arch/arm64/configs/kconfig/sapphire.config',
+                 'arch/arm64/configs/sapphire_defconfig']
+        for required in paths:
+            if not (ROOT / required).is_file():
+                todo(f'missing {required}')
+        if (product['soc'] != board['soc'] or not product['boot']['ram_only']
+                or product['boot']['header_version'] != 4 or 'storage' in board or 'ufs' in soc['platform']
+                or int(product['framebuffer'], 0) != board['loader']['fb_base']
+                or len(soc['platform'].get('mpidrs', [])) != product['cpus']):
+            todo('OpenDuet RAM-only product and device tree disagree')
+        else:
+            ok('OpenDuet source target, v4 RAM-only. The dump is checked separately at pack time.')
     else:
-        todo('no uefi { } section: fd-base and fd-size of the phone\'s Mu-Silicium port (./bench, mkboot.py and '
-             'tools/image.py pack the boot image with them)')
-    built = ROOT / 'firmware' / name / 'uefi'
-    missing = [file for file in UEFI_FILES if not (built / file).exists()]
-    if missing:
-        todo(f'{shown(built)}/ has not {", ".join(missing)}: the port\'s build (firmware/README.md says where '
-             'Mu-Silicium leaves each)')
-    else:
-        ok(f'{shown(built)}/ has the port\'s build')
+        uefi = board.get('uefi')
+        if uefi:
+            ok(f'uefi {{ }}: fd-base {uefi["fd_base"]:#x}, fd-size {uefi["fd_size"]:#x}')
+        else:
+            todo('no uefi { } section: fd-base and fd-size of the phone\'s Mu-Silicium port (./bench, mkboot.py and '
+                 'tools/image.py pack the boot image with them)')
+        built = ROOT / 'firmware' / name / 'uefi'
+        missing = [file for file in UEFI_FILES if not (built / file).exists()]
+        if missing:
+            todo(f'{shown(built)}/ has not {", ".join(missing)}: the port\'s build (firmware/README.md says where '
+                 'Mu-Silicium leaves each)')
+        else:
+            ok(f'{shown(built)}/ has the port\'s build')
 
     step('Step 3. The loader')
     loader, platform = board.get('loader'), soc.get('platform')
@@ -1936,15 +2038,22 @@ def doctor_text(name, board, soc, mine, directory):
 
     step('Step 4. The first boot')
     listed = board.get('features', [])
-    if not listed:
+    if ram:
+        note('Offline diagnostics only. Check XNU separately on QEMU virt.')
+    elif not listed:
         ok('no feature listed: the first boot touches nothing of the phone (BENCH_DEFCONFIG=phone_first ./bench run)')
     else:
         ok(f'{len(listed)} feature{"s" if len(listed) != 1 else ""} listed: {", ".join(listed)}')
-    if isinstance(platform, dict) and isinstance(platform.get('cores'), int) and platform['cores'] > 1:
+    if not ram and isinstance(platform, dict) and isinstance(platform.get('cores'), int) and platform['cores'] > 1:
         note(f'start with one core (cpus=1), then all {platform["cores"]}; a hang at the second is psci or core-shift '
              'in soc.dtsi')
     boot = board.get('boot')
-    if boot:
+    if ram:
+        if listed:
+            todo('unexpected board drivers enabled')
+        else:
+            ok('storage and board drivers disabled')
+    elif boot:
         ok(f'boot {{ }}: ./bench starts nothing on a phone whose fastboot is not "{boot["fastboot_product"]}"')
     else:
         note('no boot { } section, which is optional: fastboot-product in it makes ./bench refuse another phone, '
@@ -1959,6 +2068,9 @@ def doctor_text(name, board, soc, mine, directory):
         note('nothing more can be listed with what the files have now')
     note(f'tools/boards.py status {name} has every feature and what each still needs')
     out.append('')
+    if ram and not left[0]:
+        out.append(f'{name}: RAM-only source checks passed. Physical boot remains unverified.')
+        return as_written('\n'.join(out)) + '\n', 0
     out.append(f'{name}: ' + (f'{left[0]} thing{"s" if left[0] != 1 else ""} to do before the first boot'
                               if left[0] else 'nothing left to do before the first boot') +
                ' (Documentation/porting.md)')
@@ -1970,7 +2082,7 @@ def main(arguments=None):
     parser.add_argument('--devices', action='append', default=[], type=Path, metavar='DIR',
                         help='a directory of device packages (DIR/NAME/board.dts) to take as well as arch/arm64/boot/dts/')
     commands = parser.add_subparsers(dest='command', required=True)
-    tree = 'the phone\'s Android device tree as source: dtc -I dtb -O dts fdt.dtb > phone.dts (Documentation/porting.md)'
+    tree = 'the phone\'s Android device tree, compiled (adb exec-out tree, from the loader) or as source (Documentation/porting.md)'
     which_panel = 'the panel\'s node, when the tree has several (msm_drm.dsi_display0= in Android\'s /proc/cmdline names it)'
     commands.add_parser('list', help='the boards, one a line')
     commands.add_parser('show', help='one board with its SoC\'s values').add_argument('board', metavar='BOARD')
@@ -1981,6 +2093,15 @@ def main(arguments=None):
     commands.add_parser('features', help='Documentation/features.md: what each feature needs written down')
     commands.add_parser('gen', help='write the tables the code is built with').add_argument(
         '--out', type=Path, default=OUT, metavar='DIR', help='where (build/boards)')
+    data = commands.add_parser('data', help='one board as boot data: a built kernel and loader read it at boot')
+    data.add_argument('board', metavar='BOARD')
+    data.add_argument('-o', dest='out', type=Path, metavar='FILE', help='into FILE rather than printed')
+    data.add_argument('--package', type=Path, metavar='DIR', help='of the board.dts and soc.dtsi in DIR, as the board BOARD')
+    data.add_argument('--on', action='append', default=[], metavar='FEATURE', help='with --package: this driver listed')
+    data.add_argument('--off', action='append', default=[], metavar='FEATURE', help='with --package: this one not')
+    drivers = commands.add_parser('drivers', help='the drivers a package lists or could, one a line: NAME on|off')
+    drivers.add_argument('board', metavar='BOARD')
+    drivers.add_argument('--package', type=Path, required=True, metavar='DIR', help='its board.dts and soc.dtsi')
     compare = commands.add_parser('compare', help='a board and its SoC file against a device tree')
     compare.add_argument('board', metavar='BOARD')
     compare.add_argument('--dts', type=Path, required=True, metavar='FILE', help=tree)
@@ -2030,12 +2151,30 @@ def main(arguments=None):
         if not problems:
             print(f'{len(boards)} boards, {len({board["soc"] for board in boards.values()})} SoCs: ok')
         return 1 if problems else 0
+    if options.command == 'data':
+        # (one phone's: another package that is not right does not stop it)
+        package = options.package
+        if package is None:
+            found = next((path.parent for path in board_files() if path.parent.name == options.board), None)
+            if found is None:
+                raise SystemExit(f'no board "{options.board}" here (tools/boards.py list), or give its files: --package DIR')
+            package = found
+        text = data_of_package(package, options.board, options.on, options.off)
+        if options.out:
+            options.out.write_text(text)
+        else:
+            print(text, end='')
+        return 0
+    if options.command == 'drivers':
+        for feature, listed in drivers_of_package(options.package, options.board):
+            print(feature, 'on' if listed else 'off')
+        return 0
     if options.command == 'doctor':
         socs, boards, mine = one_board(options.board)
         found = next(path.parent for path in board_files() if path.parent.name == options.board)
         text, left = doctor_text(options.board, boards.get(options.board), socs.get(options.board, {}), mine, found)
         print(text, end='')
-        return 1 if mine else 0
+        return 1 if mine or (options.board == "sapphire" and left) else 0
     if options.command in ('compare', 'show'):
         # (one phone's, as status: and a package that is not right yet is compared and shown all the same, its problems
         # said first, for comparing is how a porter finds what is wrong)

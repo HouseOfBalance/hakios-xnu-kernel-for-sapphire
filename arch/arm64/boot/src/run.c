@@ -73,6 +73,10 @@ show_boot_logo(const uint8_t *logo, uint32_t size)
 	flush_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
 	return y0 + h + h / 3;
 }
+#ifdef SAPPHIRE_XNU
+#include "sapphire_topology.h"
+#endif
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -91,6 +95,32 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
+	}
+#ifdef SAPPHIRE_XNU
+#ifdef SAPPHIRE_RAMDISK
+	if (!pi.ramdisk || pi.ramdisk_size != 0x800000 || memcmp(pi.ramdisk + 32, "NXSB", 4) ||
+	    memcmp(pi.ramdisk + 0x400020, "NXSB", 4)) {
+		return 0;
+	}
+#else
+	if (pi.ramdisk_size) {
+		return 0;
+	}
+#endif
+	if (pi.resident || pi.resident_rd || pi.firmware_size || pi.board_size ||
+	    picked_args[0] || (!str_eq(pi.cmdline, "fw=0") && !str_eq(pi.cmdline, "fw=0 cpus=3") &&
+	    !str_eq(pi.cmdline, "fw=0 cpus=7"))) {
+		return 0;
+	}
+	checkpoint = 0;
+#else
+	platform_choose(&pi, firmware_fb_base);         /* (a payload sent over USB may describe the phone anew) */
+#endif
+	if (picked_args[0] != 0) {                      /* what the picker added: behind the payload's own */
+		static char line[4096];
+
+		format_into(line, sizeof(line), "%s %s", pi.cmdline, picked_args);
+		pi.cmdline = line;
 	}
 	const uint8_t *kernel = pi.kernel;
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
@@ -127,6 +157,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			print("rdres %x: past the RAM given to the kernel (%x bytes): not started\n", pi.resident_rd, win_size);
 			return 0;
 		}
+		spilled = 0;
 		resident_rd_size = pi.resident_rd;
 	}
 	if (pi.resident != NULL) {
@@ -140,13 +171,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			    (uint64_t)pi.resident_size, win_size);
 			return 0;
 		}
+		spilled = 0;
 		memcpy((void *)(phys_base + RESIDENT_RD_OFFSET), pi.resident, pi.resident_size);
 		resident_rd_size = pi.resident_size;
 		print("resident image from the payload: %x bytes\n", (uint64_t)pi.resident_size);
 	}
 	if (resident_rd_size != 0) {
 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
-		uint64_t res_size = (resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+		/* (what of it stays in the kernel's RAM: spill.c) */
+		uint64_t res_size = (resident_rd_size - spill_out(kernel, pi.kernel_size) + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 
 		if (kern_hi + rd_size > res_pa) {
 			print("kernel and ramdisk overlap the resident image\n");
@@ -161,8 +194,42 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			rd1_size = res_size;
 		}
 	}
-	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
-	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
+	/*
+	 * The phone's own firmware for the kernel's drivers, read from its partitions now (fwread.c): what the payload's
+	 * "firmware" entry asks for, after the images, inside the static region as they are.
+	 */
+	uint64_t fw_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size, fw_size = 0;
+
+#ifdef SAPPHIRE_XNU
+	int fw_off = 1;
+#else
+	int fw_off = 0;
+#endif
+
+	for (const char *c = pi.cmdline; *c; c++) {
+		fw_off |= starts_with(c, "fw=0") && (c == pi.cmdline || c[-1] == ' ');
+	}
+	/* (each start, unless the command line says fw=0: what the payload names, and what the phone's tree says it has) */
+	if (!fw_off) {
+		uint64_t end = phys_base + win_size, keep = 0x4000000ULL + 0x10000 + 2 * PAGE_SIZE_MAX;
+
+		if (end > fw_pa + keep) {
+			fw_size = fw_pack((uint8_t *)fw_pa, end - fw_pa - keep, pi.firmware, pi.firmware_size);
+		}
+		if (fw_size != 0) {
+			static char line[4096];
+			char more[256];
+
+			print("firmware pack at pa %x size %x\n", fw_pa, fw_size);
+			fw_args(more, sizeof(more), pi.cmdline);
+			if (more[0] != 0) {
+				format_into(line, sizeof(line), "%s %s", pi.cmdline, more);
+				pi.cmdline = line;
+			}
+		}
+	}
+	/* everything up to topOfKernelData is the kernel's static region: it must cover both images, and the firmware */
+	uint64_t dt_pa = fw_pa + fw_size;
 	uint64_t dt_max = 0x10000;
 	uint64_t ba_pa = dt_pa + dt_max;
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
@@ -183,7 +250,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		memcpy((void *)(sg->vmaddr + slide), kernel + sg->fileoff, sg->filesize);
 	}
 	print("kernel loaded at pa %x..%x\n", kern_lo, kern_hi);
+#ifndef SAPPHIRE_PROBE
 	kernel_pac_setup(kernel, pi.kernel_size, mh, slide, kern_lo, kern_hi);
+#endif
 	if (rd_resident) {
 		print("resident ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	} else if (rd_size != 0) {
@@ -210,10 +279,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_requested = 0;
 	block_write_part = -1;
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
+	block_darwin_part[0] = '\0';
+	block_darwin_renamed = 0;
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			kernel_mpidr = core_affinity(PLAT, c[8] - '0');
+			if (kernel_mpidr == ~0ULL) return 0;
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -228,9 +300,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
 		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[11] == 0 || c[11] == ' ');
+		if (starts_with(c, "darwin_part=") && (c == pi.cmdline || c[-1] == ' ')) {
+			unsigned n = 0;
+
+			while (c[12 + n] != '\0' && c[12 + n] != ' ' && n + 1 < sizeof(block_darwin_part)) {
+				block_darwin_part[n] = c[12 + n];
+				n++;
+			}
+			block_darwin_part[n] = '\0';
+		}
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
+#ifdef SAPPHIRE_XNU
+	if (battery_requested || ufs_requested || block_probe_requested || block_write_requested ||
+	    hc_requested || this_mpidr != 0 || psci_call(PSCI_AFFINITY_INFO, 1, 0, 0) != 1) {
+		print("Sapphire: refused unsafe request or CPU 1 not off\n");
+		return 0;
+	}
+	kernel_mpidr = 1;
+#endif
 	if (battery_requested) {
 		charger_start();
 	}
@@ -266,6 +355,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
+#if defined(SAPPHIRE_XNU) && !defined(SAPPHIRE_VM)
+	if (kernel_live == NULL || kernel_mpidr == this_mpidr ||
+	    (uintptr_t)kernel_live > kern_hi - sizeof(*kernel_live) ||
+	    kernel_live->magic2 != KERNEL_LIVE_MAGIC2 || !kernel_log_believable(kernel_live) ||
+	    kernel_live->log < vm_lo || kernel_live->log >= vm_hi ||
+	    kernel_live->log_head + kernel_live->log_ring > vm_hi - kernel_live->log ||
+	    kernel_live->log_len < vm_lo || kernel_live->log_len > vm_hi - 4 ||
+	    kernel_live->log_ring_at < vm_lo || kernel_live->log_ring_at > vm_hi - 4 ||
+	    kernel_live->log_wrapped < vm_lo || kernel_live->log_wrapped > vm_hi - 4) {
+		print("Sapphire: no usable live kernel log\n");
+		return 0;
+	}
+#endif
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
 		if (*q == 0x545352444C554E58ULL /* "XNULDRST" */) {
 			q[1] = kernel_mpidr != this_mpidr ? (uint64_t)(uintptr_t)&other_cpu_return_stub :
@@ -324,6 +426,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		own_serial |= starts_with(c, "serial=");
 	}
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
+#if defined(SAPPHIRE_VM_SPLIT) && defined(SAPPHIRE_VM)
+	base_cmdline = "debug=0x8 serial=3 virtio_input=1 ";
+#endif
 	uint32_t n = 0;
 	{
 		const char *c = base_cmdline;
@@ -364,11 +469,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ba->commandLine[n++] = *c;
 		}
 	}
+	if (spilled != 0) {
+		static char text[SPILL_PIECES * 24 + 16];
+
+		spill_argument(text, sizeof(text));
+		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+	}
 	/* the boot logo on the screen: where the kernel's bar goes under it (osfmk/console/video_console.c) */
 	if (bar_y != 0) {
-		char text[32];
+		char text[48];
 
-		format_into(text, sizeof(text), "darwin_bar_y=%d ", (uint64_t)bar_y);
+		/* (and under the name hackios-xnu-kernel's kernels read it by: such a kernel runs under this loader as well) */
+		format_into(text, sizeof(text), "darwin_bar_y=%d hakios_bar_y=%d ", (uint64_t)bar_y, (uint64_t)bar_y);
 		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {
 			ba->commandLine[n++] = *c;
 		}
@@ -455,6 +569,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		entropy((uint8_t *)&unit_seed, sizeof(unit_seed));
 	}
 	unit_from_seed(unit_seed, &unit);
+	if (unit_override(pi.cmdline, &unit) != 0) {
+		print("identity: some unit_ arguments are not of their form: the seed's values for those\n");
+	}
+	dt_product_name = unit.name[0] != '\0' ? unit.name : NULL;
 	print("identity: serial number %s, ECID %x%s\n", unit.serial, unit.ecid,
 	    unit_given ? "" : " (a random one: another device at every boot; identity= keeps one, tools/identity.py)");
 	struct identity_view id;
@@ -472,8 +590,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	dt_prop_padded(&w, "serial-number", unit.serial, 32);
 	dt_prop_padded(&w, "mlb-serial-number", unit.mlb, 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
-	dt_prop_padded(&w, "region-info", "LL/A", 32);
+	dt_prop_padded(&w, "model-number", unit.model_number, 32);
+	dt_prop_padded(&w, "region-info", unit.region, 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
@@ -495,11 +613,27 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "display-rotation", 0);
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+#ifdef SAPPHIRE_XNU
+	/* From Sapphire's KGSL and GPU SMMU nodes. Description only. */
+	const uint32_t a610[] = {
+		0x06010001, 0x05900000, 0x90000, 0x059a0000, 0x10000, 177, 0, 1, 1, 4
+	};
+	dt_prop(&w, "sapphire-a610", a610, sizeof(a610));
+	/* QUP0 SE2, N7 IRQ/reset/AVDD and coordinate limits from the DTB. */
+	const uint32_t n7[] = {
+		0x04a88000, 0x4000, 0x38, 80, 2, 86, 36, 17279, 38399, 10
+	};
+	dt_prop(&w, "sapphire-fts", n7, sizeof(n7));
+#endif
 	/*
 	 * which machine this is, for the kernel (bsd/dev/board/board.c finds the board's row by it): a board
 	 * the kernel has no row for gets no access to anything of a phone
 	 */
 	dt_prop_str(&w, "darwin-board", plat->name);
+	/* ... and the board itself, when the payload described it: the kernel need not have been built with it */
+	if (plat == &platform_given) {
+		dt_prop(&w, "opencore-board", pi.board, pi.board_size);
+	}
 	/*
 	 * where the kernel is to start its other cores: the PAC keys first (secondary_cpu_entry), when the
 	 * kernel has keys (kernel_pac_setup()). Without, its own reset vector: a core without pointer
@@ -566,6 +700,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * images present the big resident one is the root and the payload's
 	 * small one is the second disk.
 	 */
+#ifdef SAPPHIRE_RAMDISK
+	/* The payload was copied as one extent. Publish disjoint memory devices. */
+	uint64_t system_disk[2] = { rd_pa, 0x400000 };
+	uint64_t scratch_disk[2] = { rd_pa+0x400000, 0x400000 };
+	dt_prop(&w, "RAMDisk", system_disk, sizeof(system_disk));
+	dt_prop(&w, "RAMDisk1", scratch_disk, sizeof(scratch_disk));
+#else
 	if (rd_size != 0 || rd1_size != 0) {
 		uint64_t first[2] = { rd1_size != 0 ? rd1_pa : rd_pa, rd1_size != 0 ? rd1_size : rd_size };
 		dt_prop(&w, "RAMDisk", first, sizeof(first));
@@ -573,6 +714,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (rd_size != 0 && rd1_size != 0) {
 		uint64_t second[2] = { rd_pa, rd_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
+	}
+#endif
+	if (fw_size != 0) {
+		/* the firmware read from the phone's partitions (fwread.c), for drivers/board/image.c */
+		uint64_t pack[2] = { fw_pa, fw_size };
+		dt_prop(&w, "FirmwarePack", pack, sizeof(pack));
 	}
 	dt_end(&w);
 	if (more_cores && plat->timeout_scale != 0) {
@@ -598,6 +745,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
 	dt_identity(&w, id.product.props, id.product.count, id.product.data);
+	if (dt_product_name != NULL) {
+		dt_prop_str(&w, "product-name", dt_product_name);
+	}
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
@@ -653,26 +803,47 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = core_index(plat, kernel_mpidr);
+	if (boot_core < 0) return 0;
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				if (core < 0 || core >= plat->cores) continue;
+				uint64_t mpidr = core_affinity(plat, core);
 				int64_t state;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (mpidr == this_mpidr) {
 					continue;
 				}
+#ifdef SAPPHIRE_XNU
+				/* The resident loader owns CPU 0. A 3-core run stays in cluster 0. */
+				if (!str_eq(pi.cmdline, "fw=0 cpus=7") && core > 3) continue;
+				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+				if (state == 1) {
+#else
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
 				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+#endif
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
 				}
 			}
 		}
+#ifdef SAPPHIRE_XNU
+		int expected = str_eq(pi.cmdline, "fw=0 cpus=7") ? 7 : 3;
+#if defined(SAPPHIRE_VM) && !defined(SAPPHIRE_VM_SPLIT)
+		int split_ids = 0;
+#else
+		int split_ids = 1;
+#endif
+		if (!sapphire_topology_valid(cpu_mpidr, cpu_count, expected, split_ids)) {
+			print("Sapphire: refused unexpected CPU handoff\n");
+			return 0;
+		}
+#endif
 		print("cores for the kernel, in the order it takes them:");
 		for (int i = 0; i < cpu_count; i++) {
 			print(" %x", cpu_mpidr[i]);
@@ -697,7 +868,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if (plat->small_cores & (1u << core_index(plat, cpu_mpidr[i]))) {
 			dt_prop_u32(&w, "small-core", 1);
 			dt_prop_u32(&w, "cluster-type", 'E');
 		} else {
@@ -725,6 +896,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+#if defined(SAPPHIRE_XNU) && !defined(SAPPHIRE_VM)
+	/* Third timer entry in the stock DTB: GIC PPI 3. */
+	dt_prop_u32(&w, "virtual-timer-intid", 19);
+#endif
 	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
 	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
@@ -766,7 +941,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	wdt_set_ms(60000);
 
 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
+#ifdef SAPPHIRE_XNU
+	/* CPU 0 never enters XNU. Only these two fields are read by other_cpu_entry.
+	 * Leave the monitor's GIC interface alone and keep interrupts masked. */
+	__asm__ volatile ("msr daifset, #0xf");
+	loader_ctx[CTX_SCTLR] = READ_SYSREG(SCTLR_EL1);
+	loader_ctx[CTX_CPACR] = READ_SYSREG(CPACR_EL1);
+	{
+#else
 	if (loader_save_ctx() == 0) {
+#endif
 		/*
 		 * On real hardware (under the Qualcomm hypervisor) dirty data-cache
 		 * lines do not survive the MMU-off round trip. UEFI stays resident,

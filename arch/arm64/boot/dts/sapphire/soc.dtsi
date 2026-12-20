@@ -1,0 +1,19 @@
+/dts-v1/;
+
+// Khaje. GIC, CPU groups and PSCI from the live device tree.
+/ {
+	name = "sm6225";
+	description = "Qualcomm SM6225 (Khaje)";
+	platform {
+		// Standard Qualcomm peripheral window used by the loader.
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		gic-dist = <0x0f200000>;
+		gic-redist = <0x0f300000>;
+		cores = <8>;
+		mpidrs = <0 1 2 3 0x100 0x101 0x102 0x103>;
+		gic-redist-size = <0x100000>;
+		small-cores = <0xf>;
+		psci = "smc";
+	};
+};

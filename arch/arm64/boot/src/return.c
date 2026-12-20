@@ -86,11 +86,13 @@ __asm__ (
         ".globl loader_return_stub\n"
         "loader_return_stub:\n"
         "  msr daifset, #0xf\n"
+#ifndef SAPPHIRE_PROBE
         /* PSTATE bits the kernel may have left set. PAN in particular is fatal:
          * UEFI maps its memory as EL0-accessible, so with PAN every data access
          * (including the exception handler's own stack push) faults. */
         "  .inst 0xd500409f\n"          /* msr PAN, #0 */
         "  .inst 0xd500407f\n"          /* msr UAO, #0 */
+#endif
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"
