@@ -16,6 +16,7 @@
 #define EXFAT_FILE              0x85
 #define EXFAT_STREAM            0xc0
 #define EXFAT_NAME              0xc1
+#define EXFAT_DIR_MAX           (256u << 20)    /* a directory's bytes at most */
 
 FS_API int
 exfat_probe(struct fs *fs)
@@ -42,7 +43,7 @@ exfat_next(struct fs *fs, uint32_t c)
 {
 	uint8_t b[4];
 
-	if (c < 2 || c >= fs->u.exfat.clusters + 2 || !fs_get(fs, fs->u.exfat.fat_at + 4ull * c, 4, b))
+	if (c < 2 || c - 2 >= fs->u.exfat.clusters || !fs_get(fs, fs->u.exfat.fat_at + 4ull * c, 4, b))
 		return 0;
 	uint32_t v = fs_le32(b);
 	return v >= 2 && v < 0xfffffff7u ? v : 0;
@@ -69,18 +70,33 @@ exfat_read(struct fs *fs, const struct fs_node *node, uint64_t off, uint64_t len
 			done += n;
 			break;
 		}
-		uint32_t c = (uint32_t)node->id;
-		uint64_t run;
+		uint32_t first = (uint32_t)node->id, c = first;
+		uint64_t run, index = at >> bits, heap_end = (uint64_t)fs->u.exfat.clusters + 2;
+		if (index >= fs->u.exfat.clusters)      /* (longer than the volume: a chain that bites its tail) */
+			break;
 		if (node->flags & 1) {          /* one run of clusters: no FAT to read */
-			c += (uint32_t)(at >> bits);
-			run = (uint64_t)((uint32_t)node->id + ((node->size + size - 1) >> bits) - c) << bits;
-		} else {
-			for (uint64_t skip = at >> bits; skip && c; skip--)
-				c = exfat_next(fs, c);
-			if (c < 2)
+			uint64_t count = (node->size >> bits) + ((node->size & (size - 1)) != 0);
+			if (index >= count || first < 2 || first + index >= heap_end)
 				break;
+			c = first + (uint32_t)index;
+			count -= index;
+			run = (count < heap_end - c ? count : heap_end - c) << bits;
+		} else {
+			uint64_t i = 0;
+			/* (on from where the last piece of the same file was found) */
+			if (fs->u.exfat.last_first == first && first && fs->u.exfat.last_index <= index) {
+				i = fs->u.exfat.last_index;
+				c = fs->u.exfat.last_cluster;
+			}
+			for (; i < index && c; i++)
+				c = exfat_next(fs, c);
+			if (c < 2 || c >= heap_end)
+				break;
+			fs->u.exfat.last_first = first;
+			fs->u.exfat.last_index = (uint32_t)index;
+			fs->u.exfat.last_cluster = c;
 			run = size;
-			for (uint32_t d = c, e; (e = exfat_next(fs, d)) == d + 1 && run < (1u << 22); d = e)
+			for (uint32_t d = c, e; run - (at & (size - 1)) < len - done && (e = exfat_next(fs, d)) == d + 1; d = e)
 				run += size;
 		}
 		run -= at & (size - 1);
@@ -101,7 +117,7 @@ exfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 	uint8_t e[32];
 	char name[FS_NAME_MAX];
 
-	for (uint64_t at = 0;; at += 32) {
+	for (uint64_t at = 0; at < EXFAT_DIR_MAX; at += 32) {
 		int64_t r = exfat_read(fs, dir, at, 32, e);
 		if (r != 32)
 			return r < 0 ? (int)r : FS_OK;
@@ -137,4 +153,6 @@ exfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 		if (fn(arg, name, &node))
 			return FS_OK;
 	}
+	fs->why = "an exFAT directory without an end";
+	return FS_BAD;
 }

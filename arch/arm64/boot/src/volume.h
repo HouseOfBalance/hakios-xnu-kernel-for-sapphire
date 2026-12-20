@@ -96,11 +96,13 @@ struct fs {
 			uint32_t sector, cluster;       /* bytes */
 			uint64_t fat_at, root_at, data_at;
 			uint32_t root_entries, root_cluster, clusters;
+			uint32_t last_first, last_index, last_cluster;  /* the chain last walked, and how far */
 		} fat;
 		struct {
 			uint32_t cluster_bits;
 			uint64_t fat_at, heap_at;
 			uint32_t clusters, root_cluster;
+			uint32_t last_first, last_index, last_cluster;  /* as FAT's */
 		} exfat;
 	} u;
 };

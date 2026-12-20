@@ -158,9 +158,12 @@ erofs_lcluster(struct fs *fs, const struct fs_node *node, const struct erofs_z *
 	uint64_t ebase = z->header + 8;
 
 	if (node->layout == EROFS_COMPRESSED_FULL) {
-		/* 8 bytes each: advice (the type in its low bits), clusterofs, then a block or two deltas */
+		/*
+		 * 8 bytes each: advice (the type in its low bits), clusterofs, then a block or two deltas. They start 8 bytes
+		 * further than the compact ones (Linux's Z_EROFS_FULL_INDEX_START: room an older header had)
+		 */
 		uint8_t d[8];
-		uint64_t pos = ebase + lcn * 8;
+		uint64_t pos = ebase + 8 + lcn * 8;
 		if (!fs_get(fs, pos, 8, d))
 			return FS_IO;
 		m->next_pack = pos + 8;
@@ -292,8 +295,10 @@ erofs_z_map(struct fs *fs, const struct fs_node *node, const struct erofs_z *z, 
 	/* the head: this lcluster, if OFF is past where its extent starts; else back by the deltas */
 	uint32_t back = m.type == Z_NONHEAD ? m.delta0 : endoff >= m.clusterofs ? 0 : 1;
 	head = lcn;
+	/* (no extent is longer than the work area takes: past that there is no head to look for) */
+	uint64_t most = (fs->work_size / 2 >> z->lbits) + 2;
 	while (back) {
-		if (head < back)
+		if (head < back || lcn - head > most)
 			return FS_BAD;
 		head -= back;
 		if ((r = erofs_lcluster(fs, node, z, head, &m)) < 0)
@@ -311,6 +316,10 @@ erofs_z_map(struct fs *fs, const struct fs_node *node, const struct erofs_z *z, 
 	struct erofs_lcl n;
 	uint32_t cblks = 0;
 	for (uint64_t l = head + 1; l < z->total; l++) {
+		if (l - head > most) {
+			fs->why = "an EROFS extent bigger than the work area";
+			return FS_UNSUPPORTED;
+		}
 		if ((r = erofs_lcluster(fs, node, z, l, &n)) < 0)
 			return r;
 		if (l == head + 1 && n.type == Z_NONHEAD)
@@ -322,6 +331,9 @@ erofs_z_map(struct fs *fs, const struct fs_node *node, const struct erofs_z *z, 
 	}
 	if (end > node->size)
 		end = node->size;
+	/* (indexes that contradict one another: the extent they give does not hold the byte it was looked up for) */
+	if (off < x->la || off >= end)
+		return FS_BAD;
 	x->llen = end - x->la;
 
 	/* the pcluster's size: one lcluster, or a big pcluster's blocks (in the first nonhead after the head) */
@@ -370,10 +382,12 @@ erofs_z_decode(struct fs *fs, const struct erofs_extent *x, uint8_t **out)
 	if (!fs_get(fs, x->pa, x->plen, in))
 		return FS_IO;
 	if (x->alg == 0x100) {          /* plain: the bytes as they are */
-		memcpy(o, in, x->llen < x->plen ? x->llen : x->plen);
+		if (x->llen > x->plen)
+			return FS_BAD;
+		memcpy(o, in, x->llen);
 	} else if (x->alg == 0x101) {   /* plain, rotated within its block: from where the extent starts in a block */
 		uint64_t skip = x->la & (bs - 1), right = bs - skip < x->llen ? bs - skip : x->llen;
-		if (x->plen > bs || x->llen > bs)
+		if (x->plen > bs || x->llen > bs || skip + right > x->plen || x->llen - right > x->plen)
 			return FS_BAD;
 		memcpy(o, in + skip, right);
 		memcpy(o + right, in, x->llen - right);

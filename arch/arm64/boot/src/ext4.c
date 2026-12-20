@@ -91,13 +91,13 @@ ext4_map(struct fs *fs, const struct fs_node *node, uint64_t lblk, uint64_t *pbl
 		uint8_t h[12], e[12];
 		uint64_t node_at = 0;           /* 0: the root, in i_block */
 		for (int level = 0; level < 8; level++) {
-			if (node_at)
-				fs_get(fs, node_at, 12, h);
-			else
+			if (!node_at)
 				memcpy(h, node->meta, 12);
-			if (fs_le16(h) != EXT4_EXTENT_MAGIC)
-				return FS_BAD;
+			else if (!fs_get(fs, node_at, 12, h))
+				return FS_IO;
 			unsigned entries = fs_le16(h + 2), depth = fs_le16(h + 6);
+			if (fs_le16(h) != EXT4_EXTENT_MAGIC || entries > ((node_at ? bs : 60) - 12) / 12)
+				return FS_BAD;
 			uint64_t next = 0, after = ~0ull;
 			int found = 0;
 			for (unsigned i = 0; i < entries; i++) {
@@ -105,8 +105,6 @@ ext4_map(struct fs *fs, const struct fs_node *node, uint64_t lblk, uint64_t *pbl
 					if (!fs_get(fs, node_at + 12 + 12ull * i, 12, e))
 						return FS_IO;
 				} else {
-					if (12 + 12 * (i + 1) > 60)
-						return FS_BAD;
 					memcpy(e, node->meta + 12 + 12 * i, 12);
 				}
 				uint32_t first = fs_le32(e);
@@ -124,7 +122,7 @@ ext4_map(struct fs *fs, const struct fs_node *node, uint64_t lblk, uint64_t *pbl
 						len -= 32768;
 					if (lblk < (uint64_t)first + len) {
 						uint64_t start = fs_le32(e + 8) | (uint64_t)fs_le16(e + 6) << 32;
-						*count = first + len - lblk;
+						*count = (uint64_t)first + len - lblk;
 						*pblk = unwritten ? 0 : start + (lblk - first);
 						return FS_OK;
 					}
@@ -220,13 +218,21 @@ ext4_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 		fs->why = "an inline ext4 directory";
 		return FS_UNSUPPORTED;
 	}
+	if (dir->size > fs->vol.size) {
+		fs->why = "an ext4 directory bigger than its volume";
+		return FS_BAD;
+	}
 	for (uint64_t block = 0; block * bs < dir->size; block++) {
 		uint64_t pblk, count;
 		int r = ext4_map(fs, dir, block, &pblk, &count);
 		if (r < 0)
 			return r;
-		if (pblk == 0)
+		if (pblk == 0) {
+			if (count > dir->size / bs)     /* (a hole to the end) */
+				break;
+			block += count - 1;
 			continue;
+		}
 		for (uint32_t at = 0; at + 8 <= bs;) {
 			uint8_t e[8];
 			if (!fs_get(fs, pblk * bs + at, 8, e))
@@ -235,7 +241,8 @@ ext4_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 			unsigned rec = fs_le16(e + 4), name_len = filetype ? e[6] : fs_le16(e + 6), type = filetype ? e[7] : 0;
 			if (rec < 8 || at + rec > bs)
 				break;
-			if (ino && name_len && 8 + name_len <= rec) {
+			/* (without the type, the length has 16 bits: a name is 255 bytes at most all the same) */
+			if (ino && name_len && name_len < FS_NAME_MAX && 8 + name_len <= rec) {
 				char name[FS_NAME_MAX];
 				if (!fs_get(fs, pblk * bs + at + 8, name_len, name))
 					return FS_IO;

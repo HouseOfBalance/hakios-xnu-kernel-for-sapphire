@@ -250,6 +250,7 @@ restart:
 }
 
 /* fs_walk: every file under a directory whose name matches, to DEPTH levels down */
+#define FS_WALK_MAX     200000
 typedef int (*fs_walk_fn)(void *arg, const char *path, struct fs_node *node);
 
 struct fs_walker {
@@ -258,7 +259,7 @@ struct fs_walker {
 	fs_walk_fn fn;
 	void *arg;
 	char path[FS_PATH_MAX];
-	unsigned len, depth;
+	unsigned len, depth, left;      /* (left: names it still looks at; folders that hold one another have no end) */
 	int stop;
 };
 
@@ -270,6 +271,9 @@ fs_walk_one(void *arg, const char *name, struct fs_node *node)
 	struct fs_walker *w = arg;
 	unsigned n = 0, at = w->len;
 
+	if (w->left == 0)
+		return w->stop = 1;
+	w->left--;
 	while (name[n])
 		n++;
 	if (at + 1 + n >= sizeof(w->path))
@@ -312,7 +316,13 @@ fs_walk(struct fs *fs, const char *path, const char *pattern, unsigned depth, fs
 	w.fn = fn;
 	w.arg = arg;
 	w.depth = depth;
+	w.left = FS_WALK_MAX;
 	if ((r = fs_lookup(fs, path, &dir)) < 0)
 		return r;
-	return fs_walk_dir(&w, &dir);
+	r = fs_walk_dir(&w, &dir);
+	if (w.left == 0 && r == FS_OK) {
+		fs->why = "more files than a phone has: folders that hold one another?";
+		return FS_BAD;
+	}
+	return r;
 }

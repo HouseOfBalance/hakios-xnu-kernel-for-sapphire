@@ -18,6 +18,7 @@
 #define FSFAT_ATTR_DIR          0x10
 #define FSFAT_ATTR_VOLUME       0x08
 #define FSFAT_ATTR_LFN          0x0f
+#define FSFAT_DIR_MAX           (65536u * 32)   /* a directory has 65536 entries at most */
 
 /* a boot sector at BASE: its numbers into fs.u.fat; 0 if it is none */
 FS_API int
@@ -106,19 +107,32 @@ fsfat_next(struct fs *fs, uint32_t c)
 	}
 }
 
-/* the volume's byte of byte OFF of the chain from FIRST (0 past its end); RUN: how many bytes on are in one piece */
+/*
+ * the volume's byte of byte OFF of the chain from FIRST (0 past its end); RUN: how many bytes on are in one piece, looked
+ * for up to WANT. Where the last one was found is kept: the next piece of the same file is looked for from there.
+ */
 FS_API uint64_t
-fsfat_byte(struct fs *fs, uint32_t first, uint64_t off, uint64_t *run)
+fsfat_byte(struct fs *fs, uint32_t first, uint64_t off, uint64_t want, uint64_t *run)
 {
 	uint32_t size = fs->u.fat.cluster, c = first;
+	uint64_t index = off / size, i = 0;
 
-	for (uint64_t skip = off / size; skip && c; skip--)
-		c = fsfat_next(fs, c);
-	if (c < 2)
+	if (index >= fs->u.fat.clusters)        /* (longer than the volume: a chain that bites its tail) */
 		return 0;
+	if (fs->u.fat.last_first == first && first && fs->u.fat.last_index <= index) {
+		i = fs->u.fat.last_index;
+		c = fs->u.fat.last_cluster;
+	}
+	for (; i < index && c; i++)
+		c = fsfat_next(fs, c);
+	if (c < 2 || c >= fs->u.fat.clusters + 2)
+		return 0;
+	fs->u.fat.last_first = first;
+	fs->u.fat.last_index = (uint32_t)index;
+	fs->u.fat.last_cluster = c;
 	/* the clusters that follow one another on the volume: one read for all of them */
 	uint64_t n = size - off % size;
-	for (uint32_t d = c, e; (e = fsfat_next(fs, d)) == d + 1 && n < (1u << 22); d = e)
+	for (uint32_t d = c, e; n < want && (e = fsfat_next(fs, d)) == d + 1; d = e)
 		n += size;
 	*run = n;
 	return fs->u.fat.data_at + (uint64_t)(c - 2) * size + off % size;
@@ -144,9 +158,8 @@ fsfat_read(struct fs *fs, const struct fs_node *node, uint64_t off, uint64_t len
 		if (len > node->size - off)
 			len = node->size - off;
 	}
-	/* (a long file's chain is walked from its start for each piece: firmware files are some MB, the walk is short) */
 	while (done < len) {
-		uint64_t run, at = fsfat_byte(fs, (uint32_t)node->id, off + done, &run);
+		uint64_t run, at = fsfat_byte(fs, (uint32_t)node->id, off + done, len - done, &run);
 		if (at == 0)
 			break;
 		uint64_t n = run < len - done ? run : len - done;
@@ -173,8 +186,9 @@ fsfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 {
 	uint8_t parts[20][26];          /* a long name's parts, up to 20 of 13 characters: 260 */
 	unsigned have = 0, sum = 0;
+	uint32_t got = 0;               /* which of them there were: a bit each */
 
-	for (uint64_t at = 0;; at += 32) {
+	for (uint64_t at = 0; at < FSFAT_DIR_MAX; at += 32) {
 		uint8_t e[32];
 		int64_t r = fsfat_read(fs, dir, at, 32, e);
 		if (r != 32)
@@ -194,7 +208,9 @@ fsfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 			if (e[0] & 0x40) {
 				have = seq;
 				sum = e[13];
+				got = 0;
 			}
+			got |= 1u << (seq - 1);
 			memcpy(parts[seq - 1], e + 1, 10);
 			memcpy(parts[seq - 1] + 10, e + 14, 12);
 			memcpy(parts[seq - 1] + 22, e + 28, 4);
@@ -207,7 +223,8 @@ fsfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 
 		char name[FS_NAME_MAX];
 		unsigned n = 0;
-		if (have && sum == fsfat_sum(e)) {      /* the long name's parts in order, as one UTF-16 string */
+		/* the long name's parts, if all of them were there, in order, as one UTF-16 string */
+		if (have && got == (1u << have) - 1 && sum == fsfat_sum(e)) {
 			uint8_t flat[20 * 26];
 			for (unsigned p = 0; p < have; p++)
 				memcpy(flat + 26 * p, parts[p], 26);
@@ -235,4 +252,6 @@ fsfat_list(struct fs *fs, const struct fs_node *dir, fs_list_fn fn, void *arg)
 		if (fn(arg, name, &node))
 			return FS_OK;
 	}
+	fs->why = "a FAT directory without an end";
+	return FS_BAD;
 }
