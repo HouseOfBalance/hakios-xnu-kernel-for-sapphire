@@ -14,7 +14,12 @@ def validate(tree,profile):
     chosen=[n for _,n in tree.walk() if n.cell('phandle')==panel and n.enabled()]
     require(len(chosen)==1 and chosen[0].name==profile['panel'],'panel')
     parent=tree.find(bus)
-    require(parent.enabled() and parent.cells('reg')==profile['bus_reg'],'I2C')
+    require(parent and parent.enabled() and parent.cells('reg')==profile['bus_reg']
+            and parent.compatible()==['qcom,i2c-geni'],'GENI I2C')
+    # The capture omits clock-frequency. 400 kHz is the driver's test
+    # timing, not a measurement. Refuse a conflicting explicit rate.
+    if 'clock-frequency' in parent.props:
+        require(parent.props['clock-frequency']==struct.pack('>I',400000),'SE2 rate')
     candidates=[c for c in parent.children if c.enabled() and panel in c.cells('panel')]
     require(len(candidates)==1 and candidates[0].name=='focaltech@38','ambiguous touch')
     n=candidates[0]
@@ -67,6 +72,9 @@ if __name__=='__main__':
     raw=Path(sys.argv[1]).read_bytes()
     profile=json.loads((repo/'device/xiaomi/sapphire/touch.json').read_text())
     validate(parse_dtb(raw),profile)
+    hint=parse_dtb(raw).find(bus).props.get('qcom,i2c-touch-active')
+    if hint and hint.rstrip(b'\0')!=profile['compatible'].encode():
+        print('Panel and bus hint differ. Keep hardware disabled until controller ID is confirmed.')
     for node,key,value in [(device,'reg',bytes(4)),(device,'status',b'disabled\0'),
             (device,'focaltech,display-coords',bytes(16)),(device,'focaltech,max-touch-number',bytes(4)),
             (device,'interrupts',bytes(8)),(display,'qcom,dsi-default-panel',bytes(4)),

@@ -71,8 +71,15 @@ static inline bool n7_service(struct n7_worker *d, unsigned ticket)
 {
     unsigned expected = ticket | 1;
     if (!d || !ticket || (ticket & 1) || d->held != N7_IRQ ||
-        !__atomic_compare_exchange_n(&d->latch, &expected, ticket, false,
+        !__atomic_compare_exchange_n(&d->latch, &expected, ticket + 2, false,
             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return false;
+    /* Re-arm before the transfer so a new edge can queue. Never reuse a
+     * consumed ticket, even within one resume or after a failed read. */
+    if (ticket == 0xfffffffeu) {
+        n7_suspend(d);
+        return false;
+    }
+    d->generation = ticket + 2;
     if (n7_poll(&d->panel)) return true;
     if (!d->panel.read) n7_suspend(d);
     return false;

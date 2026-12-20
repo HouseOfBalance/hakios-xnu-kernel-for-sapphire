@@ -654,6 +654,7 @@ touch_stream(struct hid_pipe *h, uint32_t *pixels, unsigned width, unsigned heig
 		return 0;
 	}
 	say("PASS PANEL SE2 FIFO IRQ80 suspend resume rollback\n");
+	say("PASS FT3519T FIFO 10 slots replay short duplicate recovery ticket limit\n");
 	const char *fts = "kern.darwin.sapphire_fts";
 	uint32_t events = 0;
 	size_t size = sizeof(events);

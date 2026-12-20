@@ -89,6 +89,18 @@ static uintptr_t panel_map(void *arg, unsigned pa)
     return addr && pa==0x04a88000 ? GENI_MODEL_BASE : addr;
 }
 
+struct n7_stream { unsigned down, move, up, active, bad; };
+static void stream_event(void *arg, unsigned event, unsigned id, unsigned x, unsigned y)
+{
+    struct n7_stream *s=arg;
+    if (id>=10 || x>65535 || y>65535) { ++s->bad; return; }
+    unsigned bit=1u<<id;
+    if (event==N7_DOWN && !(s->active&bit)) { s->active|=bit; ++s->down; }
+    else if (event==N7_MOVE && (s->active&bit)) ++s->move;
+    else if (event==N7_UP && (s->active&bit)) { s->active&=~bit; ++s->up; }
+    else ++s->bad;
+}
+
 int sapphire_panel_test(void)
 {
     const struct n7_resources p={0x4a88000,0x4000,56,80,2,86,36,17279,38399,10};
@@ -120,10 +132,15 @@ int sapphire_panel_test(void)
     uint8_t *b=&geni.dev.reg[1];
     b[1]=0x21; b[2]=4; b[3]=55; b[4]=0x99; b[5]=95;
     samples=0;
+    unsigned prior=0;
     for (unsigned i=0;i<2;i++) {
         m.values[12]=1;
         PANEL_CHECK(k7_pending(&panel.hw) && !k7_pending(&panel.hw));
-        PANEL_CHECK(n7_service(worker,n7_edge(worker,80)) && samples==i+1);
+        unsigned ticket=n7_edge(worker,80), before=geni.commands;
+        PANEL_CHECK(ticket && !n7_edge(worker,80));
+        PANEL_CHECK(!n7_service(worker,prior) && geni.commands==before);
+        PANEL_CHECK(n7_service(worker,ticket) && samples==i+1);
+        prior=ticket;
     }
     /* An edge can latch after the final scheduled transfer. */
     m.values[12]=1;
@@ -151,6 +168,35 @@ int sapphire_panel_test(void)
     m.blocked=0;
     PANEL_CHECK(n7_suspend(worker) && k7_clean(&m) && !geni.while_running &&
         !geni.over_depth && !geni.elsewhere && !geni.dev.written && !geni.running);
+    /* Full ten-contact frames travel through the SE2 FIFO, not a parser stub. */
+    struct n7_stream stream={0};
+    PANEL_CHECK(sapphire_panel_start(&panel,&p,&w,&layout,&ops,&m,true,true,stream_event,&stream));
+    for (unsigned i=0;i<N7_FRAME;i++) b[i]=0;
+    b[1]=0x2a;
+    for (unsigned i=0;i<10;i++) {
+        b[3+6*i]=i+1;
+        b[4+6*i]=(9-i)<<4;
+        b[5+6*i]=i+20;
+    }
+    PANEL_CHECK(n7_service(worker,n7_edge(worker,80)) && stream.down==10 && stream.active==1023);
+    unsigned failed=n7_edge(worker,80);
+    geni.short_by=1;
+    PANEL_CHECK(!n7_service(worker,failed) && worker->panel.errors==1);
+    geni.short_by=0;
+    b[58]=0x10; /* last slot duplicates the preceding ID */
+    unsigned next=n7_edge(worker,80), commands=geni.commands;
+    PANEL_CHECK(!n7_service(worker,failed) && geni.commands==commands);
+    PANEL_CHECK(!n7_service(worker,next) && worker->panel.errors==2 && !stream.move && !stream.up);
+    b[58]=0;
+    for (unsigned i=0;i<10;i++) b[2+6*i]=i<5?0x40:0x80;
+    PANEL_CHECK(n7_service(worker,n7_edge(worker,80)) && !worker->panel.errors &&
+        stream.move==5 && stream.up==5 && stream.active==31);
+    PANEL_CHECK(n7_suspend(worker) && !stream.active && stream.up==10 && !stream.bad && k7_clean(&m));
+    worker->generation=0xfffffffcu;
+    PANEL_CHECK(START_N7());
+    commands=geni.commands;
+    PANEL_CHECK(!n7_service(worker,n7_edge(worker,80)) && geni.commands==commands &&
+        !worker->held && !n7_edge(worker,80) && !START_N7() && k7_clean(&m));
 #undef PANEL_CHECK
 #undef START_N7
     return 0;
