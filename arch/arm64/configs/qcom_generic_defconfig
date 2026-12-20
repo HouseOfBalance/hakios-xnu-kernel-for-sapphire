@@ -3,5 +3,4 @@
 cpus=1
 console_screen=1
 console_scale=2
-launchd_unsecure_cache=1
 thermal=0

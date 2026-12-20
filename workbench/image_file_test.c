@@ -51,6 +51,13 @@ mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size)
 	return 0;
 }
 
+/* The test exposes RAM by its host address, just like mdevgetkernelrange. */
+vm_offset_t
+ml_static_ptovirt(vm_offset_t address)
+{
+	return address;
+}
+
 #define printf said
 #include "board/image.c"
 #undef printf

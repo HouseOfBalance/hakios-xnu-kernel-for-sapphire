@@ -94,6 +94,14 @@ flags=(--target=arm64-apple-darwin -fsyntax-only -ferror-limit=5 -nostdinc
 compile() {
 	local language=(-std=gnu11)
 	case "$1" in *.cpp) language=(-x c++ -std=gnu++20 -fno-exceptions -fno-rtti -fapple-kext) ;; esac
+	# These two osfmk sources need the same private declarations as the kernel build.
+	case "$1" in
+		osfmk/arm64/vm_bsd.c)
+			# kern/ast.h is different in BSD. Use the osfmk include order for this unit.
+			local flags=("-I$X/osfmk" "${flags[@]}")
+			language+=(-DMACH_KERNEL_PRIVATE -DMACH_KERNEL -DCONFIG_SCHED_TIMESHARE_CORE=1) ;;
+		osfmk/minicrypto/mc_provider.c) language+=(-include os/atomic_private.h) ;;
+	esac
 	if [ "$analyze" = 1 ]; then
 		# (what it finds in Apple's headers is not ours: only lines of the overlay's files are kept)
 		# (--why: the notes as well, which say how it got there, of the overlay's lines too)

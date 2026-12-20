@@ -45,3 +45,16 @@ their own.
 The kernel's own tools (assembling the tree, taking work back, verifying, the syntax check, the
 build) are in `kernel/`; the loader's build is `arch/arm64/boot/build.sh`; what builds Darwin images and starts a
 phone is in `darwin/tools/`.
+
+## Sapphire and OpenCore
+
+| Source | Purpose |
+| --- | --- |
+| `a610/` | Khaje GPU profiles, command and Mach IPC fixtures |
+| `boarddata.py`, `package.py` | Read the board package and prepare build data |
+| `ios/`, `opencore.sh`, `opencore-kit.py` | Image and OpenCore packaging tools |
+| `sapphire-user/`, `sapphire_root.py` | Build the RAM root and its programs |
+| `sapphire_ci.py`, `sapphire_isa.py` | Host checks and ARMv8.0 instruction scan |
+| `sapphire_drivers.c`, `sapphire_smp.c` | Driver and split-cluster test programs |
+| `sapphire_touch.py` | Compare the saved panel description with the board |
+| `test_sapphire.py`, `test_sapphire_ci.py`, `test_sapphire_probe.py` | Board, CI and probe regression tests |

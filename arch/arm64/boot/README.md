@@ -31,6 +31,25 @@ as when it was one file.
 
 | Part | What it is |
 | --- | --- |
+| `src/adb.c` | UEFI command channel. |
+| `src/adb_push.c` | Transfer handler included by the command channel. |
+| `src/board_given.c` | Board metadata from OpenCore. |
+| `src/boot_once.c` | Restore a saved boot partition when requested. |
+| `src/erofs.c` | Read EROFS. |
+| `src/exfat.c` | Read exFAT. |
+| `src/ext4.c` | Read ext2, ext3 and ext4. |
+| `src/fsfat.c` | Read FAT volumes. |
+| `src/fwread.c` | Read firmware from partitions. |
+| `src/lz4.c` | Decode LZ4 blocks. |
+| `src/picker.c` | Boot selection menu. |
+| `src/picker_mark.h` | Generated picker artwork. |
+| `src/recovery_note.c` | Handle the recovery request in misc. |
+| `src/sapphire_topology.h` | Khaje CPU affinities and watchdog reservation. |
+| `src/slot.c` | Identify the current slot. |
+| `src/spill.c` | Unused tail of the system image in memory. |
+| `src/super.c` | Read dynamic partition metadata. |
+| `src/volume.c` | Select and read a filesystem. |
+| `src/volume.h` | Volume interfaces. |
 | `src/conventions.h` | What the boot shim, the packer and the kernel agree on with the loader. |
 | `src/xnu.h` | The kernel's own structures the loader fills in or reads. |
 | `src/base.c` | The loader's globals, memory and strings. |
@@ -110,11 +129,12 @@ port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 
-On a phone as it comes: nothing. The loader has three places where it writes, and each exists only
-if you made it:
+The Sapphire RAM probe disables storage. Other profiles contain the following write paths.
 
 | Where | When | The code |
 | --- | --- | --- |
+| Boot and the saved boot-once record | Restore the saved image and clear the record after a one-shot boot. | `src/boot_once.c` |
+| Recovery request in misc | Clear a consumed recovery request. | `src/recovery_note.c` |
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |

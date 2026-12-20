@@ -97,7 +97,11 @@ class Arm64e(unittest.TestCase):
 
 class Pruned(unittest.TestCase):
     def test_what_a_pruned_image_leaves_out(self):
-        for rel in ('Applications/Setup.app/Setup', 'Applications/CollectionsPosterApp.app/x',
+        setup = 'Applications/Setup.app/Setup'
+        self.assertEqual(mkimage26.pruned(setup), 'Setup' in mkimage26.PRUNED_APPS)
+        with mock.patch.object(mkimage26, 'PRUNED_APPS', mkimage26.PRUNED_APPS + mkimage26.RAM_LEFT_OUT_APPS):
+            self.assertTrue(mkimage26.pruned(setup))
+        for rel in ('Applications/Diagnostics.app/x', 'Applications/CollectionsPosterApp.app/x',
                     'System/Library/Isp/fw.bin', 'System/Library/Fonts/AppFonts/a.ttf',
                     'System/Library/CoreImage/PortraitFilters.cifilter/x.metallib',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Assets.car'):

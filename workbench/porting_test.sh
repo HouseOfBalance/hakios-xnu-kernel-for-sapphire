@@ -54,6 +54,8 @@ R=$W/repo
 mkdir -p "$R/drivers" "$R/workbench" "$R/arch/arm64"
 cp -r "$REPO/tools" "$R/"
 cp -r "$REPO/arch/arm64/boot" "$R/arch/arm64/"
+mkdir -p "$R/boot/opencore/Platform/OpenDuet"
+cp "$REPO"/boot/opencore/Platform/OpenDuet/{Splash,Banner,Font}.h "$R/boot/opencore/Platform/OpenDuet/"
 # (the iPhone identity with nothing of Apple's in it: the one made from an IPSW is somebody's own)
 python3 "$R/arch/arm64/boot/mkidentity.py" --placeholder > "$R/arch/arm64/boot/identity.h"
 cp -r "$REPO"/drivers/board "$R/drivers/"

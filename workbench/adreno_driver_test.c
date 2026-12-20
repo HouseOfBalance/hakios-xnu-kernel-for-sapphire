@@ -215,6 +215,11 @@ in_memory(const void *table)
 #define get adreno_get
 #define set adreno_set
 #include "board/board.c"
+/* Test memory models managed 16 KiB pages. */
+typedef uint32_t ppnum_t;
+#define PAGE_SHIFT 14
+boolean_t pmap_valid_page(ppnum_t pn __unused) { return 1; }
+
 #include "board/adreno.c"
 #undef get
 #undef set

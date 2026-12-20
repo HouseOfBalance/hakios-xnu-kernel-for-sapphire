@@ -91,6 +91,7 @@ const uint8_t *darwin_image_file(const char *dir __unused, const char *name __un
 {
 	return NULL;
 }
+void darwin_battery_source_lost(const char *why __unused) { }
 struct darwin_battery_state;
 void darwin_battery_report(const struct darwin_battery_state *state __unused) { }
 void darwin_sound_dsp_up(void) { }

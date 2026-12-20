@@ -183,3 +183,5 @@ small example to copy; each step is one place:
 
 A key that a feature needs is a change the packages have to follow: say so in the pull request, so
 that the `devices` branch gets it at the same time.
+
+`arch/arm64/boot/dts/sapphire` carries the Xiaomi Redmi Note 13 4G (Khaje) RAM-only package.

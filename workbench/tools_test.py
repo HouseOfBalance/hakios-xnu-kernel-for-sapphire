@@ -231,17 +231,29 @@ class Repository(unittest.TestCase):
         self.assertIn(f'xnu-{tag}', (ROOT / 'README.md').read_text(), "README.md names another release")
 
     def test_the_loader_is_its_parts_and_its_readme_names_each(self):
-        # every file of arch/arm64/boot/src is included by loader.c once, and has its row in the README's table
+        # Check direct and nested includes against the complete source directory.
         unit = (ROOT / 'arch/arm64/boot/loader.c').read_text()
         readme = (ROOT / 'arch/arm64/boot/README.md').read_text()
         included = re.findall(r'(?m)^#include "src/([\w.]+)"', unit)
+        nested = {'adb_push.c': 'adb.c', 'picker_mark.h': 'picker.c', 'sapphire_topology.h': 'run.c'}
+        for child, parent in nested.items():
+            self.assertIn(parent, included)
+            source = (ROOT / 'arch/arm64/boot/src' / parent).read_text()
+            self.assertEqual(source.count(f'#include "{child}"'), 1)
+            included.append(child)
         there = sorted(path.name for path in (ROOT / 'arch/arm64/boot/src').iterdir())
         self.assertEqual(sorted(included), there)
         self.assertEqual(len(included), len(set(included)))
         for name in included:
             self.assertIn(f'| `src/{name}` |', readme, f'arch/arm64/boot/README.md has no row for src/{name}')
             first = (ROOT / 'arch/arm64/boot/src' / name).read_text().split('\n')[0]
-            self.assertTrue(first.startswith('/* Part of the loader (included by loader.c, not compiled alone): '), name)
+            if name == 'picker_mark.h':
+                self.assertTrue(first.startswith('/* made by tools/mk-pickermark.py '), name)
+            else:
+                parent = nested.get(name, 'loader.c')
+                prefix = f'/* Part of the loader (included by {parent}, '
+                self.assertTrue(first.startswith((prefix + 'not compiled alone): ',
+                                                  prefix + 'or by tests/fs on a computer): ')), name)
         self.assertEqual(len(re.findall(r'(?m)^\| `src/', readme)), len(included) + 1)     # (and the row of src/ itself)
         # the drivers' list: every start function it calls is called once (under its if (CONFIG_...) or not)
         calls = re.findall(r'(?m)^\t+(\w+_(?:init|start))\(\);', (ROOT / 'drivers/board/drivers.c').read_text())
@@ -310,7 +322,8 @@ class Repository(unittest.TestCase):
             count = len(re.findall(r'->write_blocks\(', path.read_text()))
             if count:
                 places[path.relative_to(ROOT / 'arch/arm64/boot').as_posix()] = count
-        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1})
+        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1,
+                                  'src/boot_once.c': 2, 'src/recovery_note.c': 1})
         section = (ROOT / 'arch/arm64/boot/README.md').read_text().split('## What it writes to the phone\'s storage')[1]
         for place in places:
             self.assertIn(f'`{place}`', section, f'arch/arm64/boot/README.md does not say that {place} writes to the storage')
@@ -367,8 +380,9 @@ class Repository(unittest.TestCase):
         # the kernel reads (Documentation/boot-args.md) or Darwin's side of ours does (its sources say "NAME=")
         defconfig = tool('defconfig')
         documented = set(re.findall(r'(?m)^\| `([^`]+)` \|', (ROOT / 'Documentation/boot-args.md').read_text()))
-        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'userland/userland/src', 'darwin')
+        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'userland/userland/src', 'darwin', 'graphics/arcturus/runtime')
                                 for p in (ROOT / d).rglob('*') if p.suffix in ('.c', '.m', '.h') and p.is_file())
+        loader = (ROOT / 'arch/arm64/boot/src/run.c').read_text()
         configs = sorted((ROOT / 'arch/arm64/configs').glob('*_defconfig'))
         self.assertGreater(len(configs), 3)
         for path in configs:
@@ -377,6 +391,15 @@ class Repository(unittest.TestCase):
             for argument in arguments.values():
                 name = argument.split('=', 1)[0]
                 if name in ('-v', 'cpus'):      # (XNU's own: the console on the screen, how many cores it starts)
+                    continue
+                if name == 'console_scale':
+                    config = (ROOT / 'boot/opencore/Library/OcConfigurationLib.py').read_text()
+                    self.assertIn("'console_scale=2' in args", config)
+                    self.assertIn(argument, ('console_scale=1', 'console_scale=2'))
+                    continue
+                if name == 'ufs':
+                    self.assertIn('starts_with(c, "ufs=")', loader)
+                    self.assertIn(argument, ('ufs=0', 'ufs=1', 'ufs=2'))
                     continue
                 self.assertTrue(name in documented or f'{name}=' in darwin_side,
                                 f'{path.name}: {name} is read by nothing here')

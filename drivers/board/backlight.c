@@ -397,12 +397,17 @@ dcs_send(uint32_t raw)
 	if (profile.video_mode) {
 		/* between two frames: the end of one, then the command in the blanking after it */
 		int_clear(INT_VIDEO_DONE);
-		(void)int_wait(INT_VIDEO_DONE, 40000);
+		if (!int_wait(INT_VIDEO_DONE, 40000)) {
+			return false;
+		}
 	} else {
 		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
 		uint64_t until = now_us() + 20000;
 
-		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
+		while (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) {
+			if (now_us() >= until) {
+				return false;
+			}
 			delay(50);
 		}
 	}

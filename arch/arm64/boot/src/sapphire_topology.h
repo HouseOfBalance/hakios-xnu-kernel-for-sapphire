@@ -1,4 +1,4 @@
-/* CPU 0 owns the watchdog. The split VM must hand off the same MPIDRs as Khaje. */
+/* Part of the loader (included by run.c, not compiled alone): CPU 0 owns the watchdog. The split VM must hand off the same MPIDRs as Khaje. */
 static int
 sapphire_topology_valid(const uint64_t *ids, int count, int requested, int split)
 {

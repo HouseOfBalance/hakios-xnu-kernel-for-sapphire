@@ -184,6 +184,8 @@ dt_property(const DTEntry entry, const char *name, void const **value, unsigned 
 #define SecureDTLookupEntry     dt_lookup
 #define SecureDTGetProperty     dt_property
 
+/* This fixture has QEMU's default virtual timer PPI, independent of the driver. */
+enum { GIC_INTID_VTIMER = 27 };
 #define GENERIC_GIC_V3_IRQ 1
 #include "../arch/arm64/kernel/gic_v3_irq.c"
 

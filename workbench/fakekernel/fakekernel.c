@@ -13,6 +13,18 @@
 
 const char *boot_args = "";
 const char *board = "";
+/* Drivers with no firmware image in their fixture see an empty RAM disk.
+ * Image and firmware tests provide the real lookup or a stronger fixture. */
+__attribute__((weak)) const uint8_t *
+darwin_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
+{
+	(void)dir;
+	(void)name;
+	(void)size;
+	(void)disk_out;
+	return NULL;
+}
+
 static pthread_mutex_t big = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t woken;
 static uint64_t wake_generation;

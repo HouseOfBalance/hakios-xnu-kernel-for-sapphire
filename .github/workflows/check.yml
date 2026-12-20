@@ -41,6 +41,8 @@ jobs:
           done
           exit 1
       - name: make check
+        env:
+          WORKBENCH_JOBS: "4"
         run: make check
       - name: The kernel sources assemble and export back unchanged
         run: kernel/verify.sh

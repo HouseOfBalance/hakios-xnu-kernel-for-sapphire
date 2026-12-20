@@ -167,8 +167,10 @@ whole(void)
 	size = header(4, 0);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes) && hashes == 0, "no block of hashes, and nothing after the table");
 	size = header(4, 200);
-	hashes_at(1, TABLE_END(4) + 8, 200);
-	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to be elsewhere than after the table");
+	/* Split firmware uses a packed MDT even when the original ELF had padding. */
+	hashes_at(1, 0x1000, 200);
+	CHECK(mdt_header_whole(file, 4, size, &hashes) && hashes == 200, "packed split image");
+	CHECK(!mdt_header_whole(file, 4, 0x1000 + 200, &hashes), "the block must immediately follow the table");
 	hashes_at(1, TABLE_END(4), 200);
 	hashes_at(2, TABLE_END(4), 200);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes), "two blocks of hashes");

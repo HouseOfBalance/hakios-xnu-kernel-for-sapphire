@@ -194,6 +194,15 @@ void loader_return(void) { }
 #define DARWIN_MMIO_TEST 1
 #include "board/board.c"
 #define get wifi_get
+/* No extra partition firmware exists in this fixture. */
+const uint8_t *
+darwin_firmware_pack_only(const char *begins __unused, const char *ends __unused,
+    const char **name __unused, uint64_t *size __unused, unsigned *count)
+{
+	*count = 0;
+	return NULL;
+}
+
 #include "board/wifi.c"
 #undef get
 #undef printf

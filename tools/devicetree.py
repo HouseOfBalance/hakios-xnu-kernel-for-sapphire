@@ -67,6 +67,10 @@ def dts_of(blob):
     if blob[:4] != b'\xd0\x0d\xfe\xed' or len(blob) < 40:
         raise ValueError('not a compiled device tree')
     at, names = int.from_bytes(blob[8:12], 'big'), int.from_bytes(blob[12:16], 'big')
+    total = int.from_bytes(blob[4:8], 'big')
+    if not (40 <= at < names <= total <= len(blob)) or at % 4:
+        raise ValueError('invalid block bounds')
+    blob = blob[:total]
     out, depth = ['/dts-v1/;'], 0
 
     def text_at(start):

@@ -558,7 +558,7 @@ focaltech_without_firmware(void)
 	focaltech_phone(false);
 	CHECK(FOCALTECH_FW_LENGTH == 0, "(the build's stand-in header)");
 	CHECK(!focaltech_probe(true), "not started");
-	CHECK(strstr(log_text, "no firmware built in") != NULL, "said: %s", log_text);
+	CHECK(strstr(log_text, "no firmware (none from the phone, focaltech_fw.h is empty)") != NULL, "said: %s", log_text);
 	CHECK(ft.started == 0 && ft.pram_writes == 0, "no start command, no write into its memory: %u, %u", ft.started, ft.pram_writes);
 }
 

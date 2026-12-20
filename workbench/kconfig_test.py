@@ -257,7 +257,13 @@ class Tree(unittest.TestCase):
             values, warnings, _ = kconfig.configuration(k, [name])
             self.assertEqual(warnings, [], name)
             on[name] = {n for n, v in values.items() if v}
-        self.assertEqual(on['darwin'], set(k.symbols), 'darwin: every symbol')
+        # The RAM-only policy conflicts with the storage and A660 drivers.
+        self.assertEqual(set(k.symbols) - on['darwin'], {'SAPPHIRE_RAM_ONLY'})
+        values, warnings, _ = kconfig.configuration(k, ['sapphire'])
+        self.assertEqual(warnings, [])
+        self.assertTrue(values['SAPPHIRE_RAM_ONLY'])
+        for option in ('QCOM_UFS', 'ADRENO_A6XX'):
+            self.assertFalse(values[option], option)
         self.assertNotIn('VIRTIO_BLK', on['phone'])
         self.assertNotIn('ADRENO_A6XX', on['qemu'])
         self.assertIn('VIRTIO_INPUT', on['qemu'])

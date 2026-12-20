@@ -286,6 +286,18 @@ phone(const char *name, bool video)
 }
 
 static void
+busy_frame(void)
+{
+	phone("phone-cmd", false);
+	m.busy_reads = 1000000;
+	boot_args = "backlight=2 bl_level=500";
+	darwin_backlight_init();
+	WAIT_FOR(m.busy_reads < 999990, 1000);
+	usleep(100000);
+	CHECK(m.busy_reads < 999990 && m.sent_n == 0 && m.errors == 0, "busy panel must not receive a command");
+}
+
+static void
 command_panel(void)
 {
 	uint32_t ctrl0;
@@ -678,7 +690,7 @@ incomplete_profile(void)
 	boot_args = "backlight=2 bl_bytes=3";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 
@@ -690,7 +702,7 @@ no_controller(void)
 	boot_args = "backlight=2 bl_dsi=0";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0 && m.accesses == 0, "nothing sent or touched: %u, %u", m.sent_n, m.accesses);
 }
 
@@ -701,7 +713,7 @@ no_range(void)
 	boot_args = "backlight=2 bl_min=100 bl_max=100";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 }
 
 /* a lowest number of 0 (the slider's lowest a black panel) is refused */
@@ -712,7 +724,7 @@ lowest_is_dark(void)
 	boot_args = "backlight=2 bl_min=0";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 
@@ -724,7 +736,7 @@ one_byte_too_few(void)
 	boot_args = "backlight=2 bl_bytes=1";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 
@@ -928,7 +940,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "busy_frame", busy_frame }, { "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },

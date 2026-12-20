@@ -690,7 +690,7 @@ class Check(Sandbox):
         self.assertEqual(code, 0)
         said = ' '.join(said.split())            # (as one line: the help is folded to the terminal's width)
         for text in ('NAME', 'lower-case letters, digits and dashes', '--soc SOC', 'copied from a', '--dts FILE',
-                     'dtc -I dtb -O dts', '--panel NODE', '--description TEXT'):
+                     'compiled', 'as source', '--panel NODE', '--description TEXT'):
             self.assertIn(text, said)
 
     def test_status_says_which_bluetooth_firmware_is_sent(self):
@@ -1848,12 +1848,12 @@ class DeviceTree(Sandbox):
         # the file is not there: its name and why, not a traceback
         said = refused('phone2', 'sm0002', self.dir / 'nowhere.dts')
         self.assertIn('nowhere.dts: No such file or directory', said)
-        # the tree as the phone gives it (/sys/firmware/fdt), not its source: a board with nothing in it was written
+        # A DTB with a magic word but no blocks must never create an empty package.
         compiled = self.dir / 'fdt.dtb'
         compiled.write_bytes(b'\xd0\x0d\xfe\xed' + bytes(60))
         said = refused('phone2', 'sm0002', compiled)
-        self.assertIn('is a compiled device tree', said)
-        self.assertIn(f'dtc -I dtb -O dts {compiled} > phone.dts', said)
+        self.assertIn('compiled device tree that is cut short or damaged', said)
+        self.assertIn('invalid block bounds', said)
         self.assertFalse((self.dir / 'devices/phone2').exists())
         with self.assertRaises(SystemExit) as stop:
             boards.tree_source(compiled)                 # (compare reads its tree the same way)
@@ -2273,7 +2273,7 @@ class Packages(Sandbox):
         out = self.dir / 'out'
         socs, found = boards.load()
         self.assertEqual(sorted(boards.write_generated(out, socs, found)),
-                         ['board_table.h', 'platforms.h', 'user_boards.h'])
+                         ['board_fields.h', 'board_table.h', 'platforms.h', 'user_boards.h'])
         stamp = (out / 'board_table.h').stat().st_mtime_ns
         self.assertEqual(boards.write_generated(out, socs, found), [])
         self.assertEqual((out / 'board_table.h').stat().st_mtime_ns, stamp)   # nothing to recompile for
