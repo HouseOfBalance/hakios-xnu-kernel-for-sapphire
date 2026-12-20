@@ -9,8 +9,17 @@ struct cp_fixture {
     struct bus_fixture bus;
     struct power_mock owner;
     volatile uint32_t regs[4096], ring[8192], scratch[1024];
-    unsigned mapped, fail_map, stall, packet, bad, reject, writes;
+    unsigned mapped, fail_map, stall, packet, bad, reject, writes, authorized_epoch;
 };
+static bool cp_authorize(void *arg, unsigned epoch, const struct a610_memory *memory)
+{
+    struct power_mock *provider=arg;
+    struct cp_fixture *m=(struct cp_fixture *)((char *)arg-__builtin_offsetof(struct cp_fixture,owner));
+    return provider->depth==CP_RING && epoch==m->authorized_epoch &&
+        memory->ring==m->ring && memory->scratch==m->scratch &&
+        memory->ring_va==0x200000 && memory->scratch_va==0x210000 &&
+        memory->sqe_va==0x400000 && memory->sqe_bytes==0x10000 && memory->restore_va==0x300000;
+}
 static uintptr_t cp_map(void *arg, unsigned pa)
 {
     struct cp_fixture *m=arg;
@@ -58,9 +67,9 @@ static int a610_cp_run(const struct khaje_gpu_profile *p, const struct a610_supp
     struct a610_queue *q=&h.device.queue;
     uint32_t data[16];
 #define CP8(e) do { if (!(e)) return __LINE__; } while (0)
-#define OPEN() a610_start(&h,p,s,layout,&ops,&m,&o,&mem)
+#define OPEN() a610_start(&h,p,s,layout,&ops,&m,&o,&mem,cp_authorize)
 #define FRESH() do { for (unsigned k=0; k<sizeof(m); ++k) ((volatile unsigned char *)&m)[k]=0; \
-    m.bus.rails=3; } while (0)
+    m.bus.rails=3; m.authorized_epoch=h.device.epoch+1; } while (0)
 #define DRAIN() do { m.owner.stop_ack=m.owner.invalidate_ack=h.device.epoch; \
     CP8(a610_end(&h.device) && !m.mapped && !m.bus.mapped && !m.owner.depth && \
     !m.bad && !m.owner.bad && !m.bus.bad); } while (0)
@@ -79,6 +88,15 @@ static int a610_cp_run(const struct khaje_gpu_profile *p, const struct a610_supp
     o.zap_verified=false;
     CP8(!OPEN() && !m.bus.writes);
     o.zap_verified=true;
+    CP8(!a610_start(&h,p,s,layout,&ops,&m,&o,&mem,NULL) && !m.bus.writes);
+    m.authorized_epoch=0;
+    CP8(!OPEN() && !m.mapped && !m.writes && h.device.held==CP_RING);
+    DRAIN();
+    FRESH();
+    mem.ring_va+=32768;
+    CP8(!OPEN() && !m.mapped && !m.writes && h.device.held==CP_RING);
+    DRAIN();
+    mem.ring_va=0x200000;
     for (unsigned i=1; i<=CP_RING; ++i) {
         FRESH();
         m.owner.fail=i;

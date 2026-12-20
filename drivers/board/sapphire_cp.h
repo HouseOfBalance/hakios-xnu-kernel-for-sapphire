@@ -14,6 +14,9 @@ struct a610_memory {
     unsigned ring_bytes, scratch_bytes, ring_va, scratch_va;
     unsigned sqe_va, sqe_bytes, restore_va;
 };
+/* Confirm the exact CPU mappings, IOVAs, permissions and authenticated SQE
+ * against the provider's pinned context for this epoch, before CP MMIO. */
+typedef bool (*a610_authorize_fn)(void *, unsigned, const struct a610_memory *);
 struct a610_engine {
     struct a610_device device;
     struct a610_bus bus;
@@ -95,10 +98,10 @@ static inline bool a610_program(struct a610_engine *h, const struct a610_memory 
 static inline bool a610_start(struct a610_engine *h, const struct khaje_gpu_profile *p,
     const struct a610_supplies *s, const struct a610_layout *layout,
     const struct k7_ops *ops, void *arg, const struct a610_owner *owner,
-    const struct a610_memory *memory)
+    const struct a610_memory *memory, a610_authorize_fn authorize)
 {
     if (!h || h->device.held || h->bus.mapped || h->cp || !layout ||
-        !owner || !owner->step || !memory) return false;
+        !owner || !owner->step || !memory || !authorize) return false;
     struct a610_memory m=*memory;
     if (!a610_valid_memory(&m)) return false;
     h->provider=*owner;
@@ -109,6 +112,10 @@ static inline bool a610_start(struct a610_engine *h, const struct khaje_gpu_prof
     proxy.step=a610_platform_step;
     proxy.cookie=h;
     if (!a610_begin(&h->device,p,s,&proxy)) return false;
+    if (!authorize(h->provider.cookie,h->device.epoch,&m)) {
+        a610_end(&h->device);
+        return false;
+    }
     h->cp=ops->map(arg,p->gpu);
     struct a610_queue *q=&h->device.queue;
     if (a610_program(h,&m) && a610_attach(q,p,true,(volatile uint32_t *)h->cp,K7_PAGE,

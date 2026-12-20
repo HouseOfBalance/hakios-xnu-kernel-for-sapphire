@@ -270,7 +270,7 @@ static const struct k7_ops khaje_io = { khaje_map, khaje_unmap, khaje_read, khaj
 
 int
 darwin_sapphire_a610_start(struct a610_engine *engine, const struct a610_owner *owner,
-    const struct a610_memory *memory)
+    const struct a610_memory *memory, a610_authorize_fn authorize)
 {
 	struct khaje_gpu_profile profile;
 	struct a610_supplies supplies;
@@ -279,7 +279,7 @@ darwin_sapphire_a610_start(struct a610_engine *engine, const struct a610_owner *
 	    !sapphire_resources("sapphire-a610", &profile, sizeof(profile)) ||
 	    !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies)) ||
 	    !sapphire_resources("sapphire-gpu-mmio", &layout, sizeof(layout))) return ENODEV;
-	if (a610_start(engine, &profile, &supplies, &layout, &khaje_io, NULL, owner, memory)) return 0;
+	if (a610_start(engine, &profile, &supplies, &layout, &khaje_io, NULL, owner, memory, authorize)) return 0;
 	return engine->device.held ? EBUSY : ENXIO;
 }
 
