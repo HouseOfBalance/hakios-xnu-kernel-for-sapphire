@@ -11,7 +11,8 @@ enum n7_stage {
     N7_MAP_SE2 = 1, N7_AHB_M, N7_AHB_S, N7_SE_CLK, N7_QUP2_PINS,
     N7_AVDD, N7_RESET_RELEASE, N7_FIFO, N7_IRQ
 };
-/* Each acquisition is all-or-nothing. Release is synchronous and infallible. */
+/* Release is synchronous. If restoration fails, keep the stage and
+ * dependencies pinned until a subsequent suspend succeeds. */
 typedef bool (*n7_stage_fn)(void *, unsigned, bool);
 struct n7_worker {
     struct n7_touch panel;
@@ -33,16 +34,18 @@ static inline unsigned n7_edge(struct n7_worker *d, unsigned gpio)
     return __atomic_compare_exchange_n(&d->latch, &ticket, ticket | 1, false,
         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ? ticket : 0;
 }
-static inline void n7_suspend(struct n7_worker *d)
+static inline bool n7_suspend(struct n7_worker *d)
 {
-    if (!d) return;
+    if (!d) return false;
     __atomic_store_n(&d->latch, 0, __ATOMIC_RELEASE);
     while (d->held) {
         if (d->held == N7_FIFO) n7_stop(&d->panel);
-        d->stage(d->owner, d->held--, false);
+        if (!d->stage(d->owner, d->held, false)) return false;
+        --d->held;
     }
     d->owner = NULL;
     d->stage = NULL;
+    return true;
 }
 static inline bool n7_resume(struct n7_worker *d, const struct n7_resources *p,
     const struct n7_wiring *w, n7_stage_fn stage, void *owner,

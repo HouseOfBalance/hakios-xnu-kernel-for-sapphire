@@ -29,6 +29,7 @@ def forbidden(text):
 
 def check_resources(binary):
     profiles = {
+        'sapphire-touch-mmio': [0x00400000,0x00c00000,0x01400000,0x001f0000,227,4,0x2000],
         'sapphire-fts': [0x04a88000,0x4000,56,80,2,86,36,17279,38399,10],
         'sapphire-se2': [0x04ac0000,104,105,96,6,7,2,329,1,0],
         'sapphire-a610': [0x06010001,0x05900000,0x90000,0x059a0000,0x10000,177,0,1,1,4],

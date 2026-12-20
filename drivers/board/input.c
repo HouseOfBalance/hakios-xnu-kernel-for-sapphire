@@ -225,40 +225,69 @@ sapphire_post(void *sink, unsigned type, unsigned id, unsigned x, unsigned y)
 	darwin_touch_post(type, id, x, y);
 }
 
-/* The owner supplies exclusive clock/pin/GPIO and IRQ operations. It must
- * not register the worker until it can undo every completed transition. */
-static bool
-sapphire_fts_stage(void *arg, unsigned step, bool enable)
+#include "sapphire_panel.h"
+
+/* Private, opt-in only. The caller owns the powered I/O rail, the
+ * shared vote register and all five pads for the entire transaction. */
+static uintptr_t
+khaje_map(void *ctx, unsigned pa)
 {
-	struct sapphire_panel *panel = arg;
-	struct darwin_geni_i2c *bus = panel->controller;
-	if (step != N7_FIFO) return panel->transition(panel->owner, step, enable);
-	if (enable) {
-		if (!bus->se.base || bus->se.saved || bus->timing) return false;
-		if (!darwin_geni_i2c_setup(bus, 400000)) return true;
-	}
-	darwin_geni_i2c_release(bus);
-	return !enable;
+	(void)ctx;
+	return ml_io_map(pa, K7_PAGE);
+}
+
+static void
+khaje_unmap(void *ctx, uintptr_t va)
+{
+	(void)ctx;
+	ml_io_unmap(va, K7_PAGE);
+}
+
+static unsigned
+khaje_read(void *ctx, uintptr_t va)
+{
+	(void)ctx;
+	return rd(va);
+}
+
+static void
+khaje_write(void *ctx, uintptr_t va, unsigned value)
+{
+	(void)ctx;
+	wr(va, value);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void
+khaje_delay(void *ctx, unsigned us)
+{
+	(void)ctx;
+	if (us >= 1000) sleep_us(us);
+	else spin_us(us);
 }
 
 int
-darwin_sapphire_fts_start(struct sapphire_panel *panel, uint32_t se_phys, bool exclusive)
+darwin_sapphire_fts_start(struct sapphire_panel *panel, bool exclusive, bool vio_ready)
 {
+	static const struct k7_ops ops = { khaje_map, khaje_unmap, khaje_read, khaje_write, khaje_delay };
 	struct n7_resources p;
 	struct n7_wiring w;
-	if (!sapphire_physical() || !exclusive || !panel || !panel->controller ||
-	    !panel->transition || !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
-	    !sapphire_resources("sapphire-se2", &w, sizeof(w)) || se_phys != p.se) return ENODEV;
-	return n7_resume(&panel->worker, &p, &w, sapphire_fts_stage, panel,
-	    sapphire_geni_read, panel->controller, sapphire_post, NULL) ? 0 : ENXIO;
+	struct k7_layout layout;
+	if (!sapphire_physical() || !panel || !exclusive || !vio_ready ||
+	    !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
+	    !sapphire_resources("sapphire-se2", &w, sizeof(w)) ||
+	    !sapphire_resources("sapphire-touch-mmio", &layout, sizeof(layout))) return ENODEV;
+	if (sapphire_panel_start(panel, &p, &w, &layout, &ops, NULL, exclusive, vio_ready,
+	    sapphire_post, NULL)) return 0;
+	return panel->worker.held || panel->hw.mapped ? EBUSY : ENXIO;
 }
 
-void
+int
 darwin_sapphire_fts_stop(struct sapphire_panel *panel)
 {
-	if (panel) n7_suspend(&panel->worker);
+	if (!panel) return ENODEV;
+	return n7_suspend(&panel->worker) && k7_stop(&panel->hw) ? 0 : EBUSY;
 }
-
 unsigned
 darwin_sapphire_fts_irq(struct sapphire_panel *panel, unsigned gpio)
 {
@@ -269,6 +298,8 @@ int
 darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
 {
 	if (!panel || !panel->worker.held) return ENODEV;
+	if (!ticket && k7_pending(&panel->hw)) ticket = n7_edge(&panel->worker, 80);
+	if (!ticket) return EAGAIN;
 	if (n7_service(&panel->worker, ticket)) return 0;
 	return panel->worker.held ? EAGAIN : EIO;
 }
@@ -277,6 +308,7 @@ darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
 #include "sapphire_power_test.h"
 #include "sapphire_touch_test.h"
 #include "sapphire_irq_test.h"
+#include "sapphire_khaje_test.h"
 
 static int
 sysctl_sapphire_fts SYSCTL_HANDLER_ARGS
@@ -291,7 +323,13 @@ sysctl_sapphire_fts SYSCTL_HANDLER_ARGS
 	if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQUIRE)) return EBUSY;
 	struct n7_wiring w;
 	if (!sapphire_resources("sapphire-se2", &w, sizeof(w))) return ENODEV;
-	int failed = n7_irq_run(&p, &w);
+	struct k7_layout layout;
+	if (!sapphire_resources("sapphire-touch-mmio", &layout, sizeof(layout))) return ENODEV;
+	int failed = k7_run(&layout);
+	if (!failed) {
+		printf("PASS KHAJE GPIO WEST EAST GCC XO DFS AVDD reset restore\n");
+		failed = n7_irq_run(&p, &w);
+	}
 	if (!failed) {
 		printf("PASS SE2 IRQ80 sleep wake stale 10 contacts 9 rollbacks\n");
 		failed = sapphire_fts_run(&p, sapphire_post);

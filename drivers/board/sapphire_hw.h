@@ -4,13 +4,12 @@
 #ifndef DARWIN_SAPPHIRE_HW_H
 #define DARWIN_SAPPHIRE_HW_H
 #include "sapphire_power.h"
-#include "sapphire_irq.h"
+#include "sapphire_khaje.h"
 
 struct darwin_geni_i2c;
 struct sapphire_panel {
     struct n7_worker worker;
-    n7_stage_fn transition;
-    void *owner;
+    struct k7_device hw;
     struct darwin_geni_i2c *controller;
 };
 struct sapphire_cp_lease {
@@ -18,10 +17,10 @@ struct sapphire_cp_lease {
     uint32_t physical, reg_bytes, ring_bytes, scratch_bytes, ring_va, scratch_va;
     volatile uint32_t *regs, *ring, *scratch;
 };
-int darwin_sapphire_fts_start(struct sapphire_panel *panel, uint32_t se_phys, bool exclusive);
+int darwin_sapphire_fts_start(struct sapphire_panel *panel, bool exclusive, bool vio_ready);
 unsigned darwin_sapphire_fts_irq(struct sapphire_panel *panel, unsigned gpio);
 int darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket);
-void darwin_sapphire_fts_stop(struct sapphire_panel *panel);
+int darwin_sapphire_fts_stop(struct sapphire_panel *panel);
 int darwin_sapphire_cp_open(struct a610_device *device, const struct sapphire_cp_lease *lease);
 int darwin_sapphire_cp_close(struct a610_device *device);
 int darwin_sapphire_cp_write(struct a610_queue *queue, const uint32_t *data, unsigned n, uint32_t seq);

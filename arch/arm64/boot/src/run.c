@@ -628,6 +628,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * reset and AVDD polarity. GPIO80 is the panel IRQ, not SPI329. */
 	const uint32_t se2[] = { 0x04ac0000, 104, 105, 96, 6, 7, 2, 329, 1, 0 };
 	dt_prop(&w, "sapphire-se2", se2, sizeof(se2));
+	/* TLMM and GCC apertures, parent SPI, trigger and QUP wrapper size.
+	 * Description only. Consumers must independently own the pins. */
+	const uint32_t n7_mmio[] = { 0x00400000, 0x00c00000, 0x01400000, 0x001f0000, 227, 4, 0x2000 };
+	dt_prop(&w, "sapphire-touch-mmio", n7_mmio, sizeof(n7_mmio));
 	/* CX/GX GDSCs and KGSL clock specifiers, in DT order. Provider
 	 * numbers 1/2/3 denote GPUCC/GCC/RPMCC, never raw phandles. */
 	const uint32_t supplies[] = {

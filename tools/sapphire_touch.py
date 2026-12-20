@@ -27,7 +27,26 @@ def validate(tree,profile):
     nodes={v.cell('phandle'):v for _,v in tree.walk() if v.cell('phandle')}
     wrapper=nodes.get(parent.cell('qcom,wrapper-core'))
     require(wrapper and wrapper.name=='qcom,qupv3_0_geni_se@4ac0000','wrapper')
-    gcc=tree.find('/soc/clock-controller@1400000').cell('phandle')
+    tlmm=tree.find('/soc/pinctrl@400000')
+    clock=tree.find('/soc/clock-controller@1400000')
+    require(tlmm and clock and tlmm.enabled() and clock.enabled() and wrapper.enabled(),'MMIO')
+    require('qcom,khaje-pinctrl' in tlmm.compatible() and 'qcom,khaje-gcc' in clock.compatible(),'Khaje')
+    require(n.cell('interrupt-parent')==tlmm.cell('phandle') and tlmm.cells('interrupts')==[0,227,4],'TLMM SPI')
+    require(profile['mmio']==[*tlmm.cells('reg'),*clock.cells('reg'),227,4,wrapper.cells('reg')[1]],'windows')
+    for index,expected in [('0',[(80,8),(86,8),(36,8)]),('1',[(80,2),(86,2)])]:
+        handles=n.cells('pinctrl-'+index)
+        require(len(handles)==len(expected),'GPIO groups')
+        for handle,(pin,drive) in zip(handles,expected):
+            require(handle in nodes,'GPIO phandle')
+            parts={c.name:c for c in nodes[handle].children}
+            require('mux' in parts and 'config' in parts,'GPIO config')
+            cfg=parts['config']
+            require(all(g.props.get('pins')==f'gpio{pin}\0'.encode()
+                        for g in (parts['mux'],cfg)) and parts['mux'].props.get('function')==b'gpio\0','GPIO mux')
+            require(cfg.cell('drive-strength')==drive and
+                    ('bias-pull-up' if index=='0' else 'bias-pull-down') in cfg.props,'GPIO drive')
+            if pin==36: require('output-high' in cfg.props,'AVDD')
+    gcc=clock.cell('phandle')
     a,b,c,d=wrapper.cells('clocks')
     e,f=parent.cells('clocks')
     require(a==c==e==gcc and wrapper.props.get('clock-names')==b'm-ahb\0s-ahb\0'
@@ -53,10 +72,13 @@ if __name__=='__main__':
             (device,'interrupts',bytes(8)),(display,'qcom,dsi-default-panel',bytes(4)),
             (bus,'clocks',bytes(8)),(bus,'pinctrl-0',bytes(4)),(bus,'pinctrl-1',bytes(4)),
             (bus,'interrupts',bytes(12)),(device,'vdd-supply',bytes(4)),
+            ('/soc/pinctrl@400000','reg',bytes(8)),('/soc/clock-controller@1400000','reg',bytes(8)),
+            ('/soc/pinctrl@400000','interrupts',bytes(12)),(device,'pinctrl-0',bytes(12)),
+            (device,'pinctrl-1',bytes(8)),(device,'interrupt-parent',bytes(4)),
             (bus+'/novatek@62','panel',struct.pack('>I',parse_dtb(raw).find(display).cell('qcom,dsi-default-panel')))]:
         tree=parse_dtb(raw)
         tree.find(node).props[key]=value
         try: validate(tree,profile)
         except ValueError: continue
         raise AssertionError(key)
-    print('PASS N7 FocalTech SE2 GPIO6/7, IRQ80, reset86, AVDD36, 10 contacts, 12 negative DTBs, hardware disabled')
+    print('PASS N7 FocalTech SE2 GPIO6/7, IRQ80, reset86, AVDD36, 10 contacts, 18 negative DTBs, hardware disabled')
