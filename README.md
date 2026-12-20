@@ -1,7 +1,10 @@
-# HackiOS-XNU kernel
+# HackiOS-XNU kernel for Sapphire
 
 Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
 On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.
+
+This checkout contains the Sapphire port for the Xiaomi Redmi Note 13 4G (SM6225-AD, Khaje), including
+the ARMv8.0 seven-core path, the Adreno 610v2 command path, and the FocalTech FT3519T input path.
 
 No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots. You make them on
 your own machine from files you have.
@@ -12,10 +15,11 @@ Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
 
 | What | State |
 | --- | --- |
-| Darwin 27.2 (24B119) | Home screen on a Snapdragon 780G phone, booted from RAM, drawn in software (`gpu=0`). Lock screen in QEMU. |
-| Darwin 26.6.2 (23G90) | Home screen on the same phone, first on 31 October 2026. |
-| Written, not yet seen on a phone | Bluetooth (`bt=2`), the kernel's own UFS driver (`phone_perf`), one image for a phone. Covered by the host tests and, where possible, by QEMU. |
-| Not working | What Darwin draws with the GPU (app icons, Liquid Glass) while the GPU is off. |
+| Sapphire target | Xiaomi Redmi Note 13 4G, SM6225-AD / Khaje, ARMv8.0, seven-core topology `{0..3, 0x100..0x103}`. |
+| QEMU | Kernel and Darwin userspace boot on portable QEMU Cortex-A53 with 45/46/47 checks passing across the GPU, touch and GENI milestones. |
+| Adreno 610v2 | RAM-backed PM4, ringbuffer, fence, timeout and fault paths are tested through IOSurface. Physical GPU initialization is still gated. |
+| FocalTech FT3519T | FT3519T report parsing, fractional coordinates, release handling and Darwin touch queue are tested with a GENI FIFO model. |
+| Physical phone | Not tested in this phase. Storage, UFS, A660 and automatic physical-device activation remain disabled. |
 
 "Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
 
@@ -27,37 +31,41 @@ More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/
 Unified product workflow (`envsetup.sh` / `out/target/product/<codename>/`):
 
     source ./envsetup.sh
-    lunch darwin_redwood-userdebug
+    lunch darwin_sapphire-userdebug
     mka bootimage        # OpenCore EFI + OpenDuet boot.img
-    mka package          # out/target/product/redwood/ bundle (manifest, SHA256SUMS, zip)
+    mka package          # out/target/product/sapphire/ bundle (manifest, SHA256SUMS, zip)
 
 Or directly step by step:
 
 1. Kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools).
-2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=redwood`).
+2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=sapphire`).
 3. Darwin's images: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
 
 What each step needs: [Documentation/building.md](Documentation/building.md).
 
 ## Run
 
-In QEMU:
+In portable QEMU:
 
     make qemu
 
-On a phone:
+The Sapphire phase-5 checks use a Cortex-A53 QEMU machine with seven Darwin CPUs. The run is RAM-only and
+ends through the existing watchdog reset path.
+
+On a phone, no automatic hardware run is provided by this checkout. If you independently prepare a compatible
+RAM image, use `fastboot boot` only and keep storage disabled.
 
     ./bench enter
     ./bench ramdisk IMAGE
     BENCH_DEFCONFIG=NAME ./bench run
 
-On a phone's first day NAME goes `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf`.
+For Sapphire, the validated workflow is the QEMU sequence `01-gpu`, `02-touch`, `03-geni`.
 `tools/defconfig.py --list` names all the defconfigs. The runs in order and what each must say:
 [Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
 
 A new phone: [Documentation/porting.md](Documentation/porting.md), and on one page
-[Documentation/porting-checklist.md](Documentation/porting-checklist.md). The Redwood (POCO X5 Pro) files are kept in the
-separate `poco-x5-pro-device` and `poco-x5-pro-uefi` repositories; this kernel is not tied to one phone.
+[Documentation/porting-checklist.md](Documentation/porting-checklist.md). This repository is currently focused on
+Sapphire. Its matching UEFI source is in [xnu-uefi-for-sapphire](https://github.com/HouseOfBalance/xnu-uefi-for-sapphire).
 
 ## Layout
 
@@ -83,6 +91,7 @@ The whole map: [Documentation/layout.md](Documentation/layout.md). Who keeps wha
 
 * Change the file where it is kept (`drivers/board/thermal.c`), not a copy in an assembled tree.
 * `make check` must pass; for a kernel change also `kernel/verify.sh` and `kernel/syntax-check.sh`.
+* Sapphire changes must pass the native driver checks and the relevant portable QEMU milestone.
 * One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`), the body says why.
 * Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
 
