@@ -10,7 +10,7 @@ static bool a610_consume(struct a610_queue *q)
     volatile uint32_t *p = q->ring + r;
     if (p[0] != 0x703d8012 || p[1] != 0x210000 || p[2] ||
         p[19] != 0x70928000 || p[20] != 0x703d8003 || p[21] != 0x210040 ||
-        p[22] || !p[23] || p[24] != 0x70928000) return false;
+        p[22] || !p[23] || p[23] != q->pending || p[24] != 0x70928000) return false;
     for (unsigned i = 0; i < 16; i++) q->scratch[i] = p[i+3];
     q->scratch[16] = p[23];
     q->regs[0x806] = q->regs[0x807];

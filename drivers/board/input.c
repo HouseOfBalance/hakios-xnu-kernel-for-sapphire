@@ -175,16 +175,26 @@ sapphire_physical(void)
 }
 
 int
-darwin_sapphire_cp_open(struct a610_queue *q, const struct sapphire_cp_lease *l)
+darwin_sapphire_cp_open(struct a610_device *device, const struct sapphire_cp_lease *l)
 {
 	struct khaje_gpu_profile p;
-	if (!sapphire_physical() || !q || q->regs || !l || !l->powered || !l->clocks ||
-	    !l->authenticated || !l->exclusive || !l->pinned_coherent ||
+	struct a610_supplies supplies;
+	if (!sapphire_physical() || !device || !l ||
+	    !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies)) ||
 	    !sapphire_resources("sapphire-a610", &p, sizeof(p)) ||
 	    l->physical != p.gpu || l->reg_bytes != p.gpu_bytes) return ENODEV;
-	enum a610_result result = a610_attach(q, &p, true, l->regs, l->reg_bytes,
+	if (!a610_begin(device, &p, &supplies, &l->owner)) return device->held ? EBUSY : ENODEV;
+	enum a610_result result = a610_attach(&device->queue, &p, true, l->regs, l->reg_bytes,
 	    l->ring, l->ring_bytes, l->ring_va, l->scratch, l->scratch_bytes, l->scratch_va);
+	if (result != A610_OK && !a610_end(device)) return EBUSY;
 	return result == A610_OK ? 0 : result == A610_BUSY ? EBUSY : EINVAL;
+}
+
+int
+darwin_sapphire_cp_close(struct a610_device *device)
+{
+	if (!device || !sapphire_physical()) return ENODEV;
+	return a610_end(device) ? 0 : EBUSY;
 }
 
 int
@@ -264,6 +274,7 @@ darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
 }
 #if CONFIG_VIRTIO_INPUT
 #include "sapphire_gpu_test.h"
+#include "sapphire_power_test.h"
 #include "sapphire_touch_test.h"
 #include "sapphire_irq_test.h"
 
@@ -304,7 +315,13 @@ sysctl_sapphire_a610 SYSCTL_HANDLER_ARGS
 	if (proc_selfpid() != 1 || !darwin_board_has(DARWIN_HAS_VIRTIO)) return EPERM;
 	if (!sapphire_resources("sapphire-a610", &profile, sizeof(profile))) return ENODEV;
 	if (__atomic_exchange_n(&running, 1, __ATOMIC_ACQUIRE)) return EBUSY;
-	int failed = sapphire_gpu_run(&profile, pixels);
+	struct a610_supplies supplies;
+	int failed = !sapphire_resources("sapphire-gpu-power", &supplies, sizeof(supplies));
+	if (!failed) failed = a610_power_run(&profile, &supplies);
+	if (!failed) {
+		printf("PASS CP A610 19 rollbacks 288 mutations reset TLBI epoch\n");
+		failed = sapphire_gpu_run(&profile, pixels);
+	}
 	__atomic_store_n(&running, 0, __ATOMIC_RELEASE);
 	if (failed) {
 		printf("A610 fixture failed at %d\n", failed);

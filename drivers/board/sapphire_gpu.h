@@ -69,10 +69,22 @@ a610_attach(struct a610_queue *q, const struct khaje_gpu_profile *p, bool leased
     return A610_OK;
 }
 
+/* Validate the fixed control words before publishing WPTR. Pixels are
+ * opaque data. Only the owner can write this pinned, private ring. */
+static inline bool a610_valid_batch(const struct a610_queue *q, unsigned start, uint32_t seq)
+{
+    if (!q || !q->ring || !seq || start > A610_WORDS-A610_BATCH) return false;
+    volatile const uint32_t *b = q->ring + start;
+    return b[0] == 0x703d8012 && b[1] == q->scratch_va && !b[2] &&
+        b[19] == 0x70928000 && b[20] == 0x703d8003 && b[21] == q->scratch_va+64 &&
+        !b[22] && b[23] == seq && b[24] == 0x70928000;
+}
+
 static inline enum a610_result
 a610_submit(struct a610_queue *q, const uint32_t *src, unsigned count, uint32_t seq)
 {
-    if (!q || !src || count != 16 || !seq || seq <= q->last) return A610_INVALID;
+    if (!q || !q->regs || !q->ring || !q->scratch || !src || count != 16 ||
+        !seq || seq <= q->last || q->expected >= A610_WORDS) return A610_INVALID;
     if (q->stopped) return A610_LOST;
     if (q->pending) return A610_BUSY;
     if (!a610_bound(q) || q->regs[A610_WPTR] != q->expected) {
@@ -99,6 +111,10 @@ a610_submit(struct a610_queue *q, const uint32_t *src, unsigned count, uint32_t 
     rb[w++] = 0;
     rb[w++] = seq;
     rb[w++] = a610_packet(0x12, 0);
+    if (!a610_valid_batch(q, w-A610_BATCH, seq)) {
+        q->stopped = true;
+        return A610_LOST;
+    }
     q->expected = w % A610_WORDS;
     q->pending = seq;
     a610_barrier(true);

@@ -82,7 +82,8 @@ static int a610_power_run(const struct khaje_gpu_profile *p, const struct a610_s
         unsigned j=controls[i];
         for (unsigned bit=0; bit<32; bit++) {
             rb[j] ^= 1u << bit;
-            PWR(!a610_consume(&d.queue) && !regs[0x806] && !mem[16] && mem[0]==0x11223344);
+            PWR(!a610_valid_batch(&d.queue,0,2) && !a610_consume(&d.queue));
+            PWR(!regs[0x806] && !mem[16] && mem[0]==0x11223344);
             rb[j] ^= 1u << bit;
         }
     }
