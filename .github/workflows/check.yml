@@ -32,7 +32,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
-               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld zlib1g-dev libssl-dev \
+               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang clang-19 lld zlib1g-dev libssl-dev \
                    qemu-system-arm qemu-efi-aarch64; then
               exit 0
             fi
@@ -40,11 +40,12 @@ jobs:
             sleep $((attempt * 30))
           done
           exit 1
+      - name: The kernel sources assemble and export back unchanged
+        run: kernel/verify.sh
+      - name: The kernel files HackiOS adds compile (syntax, types and formats only)
+        # XNU's osfmk/kern/bits.h uses __builtin_clzg and __builtin_ctzg.
+        run: PATH="/usr/lib/llvm-19/bin:$PATH" kernel/syntax-check.sh
       - name: make check
         env:
           WORKBENCH_JOBS: "4"
         run: make check
-      - name: The kernel sources assemble and export back unchanged
-        run: kernel/verify.sh
-      - name: The kernel files HackiOS adds compile (syntax, types and formats only)
-        run: kernel/syntax-check.sh
