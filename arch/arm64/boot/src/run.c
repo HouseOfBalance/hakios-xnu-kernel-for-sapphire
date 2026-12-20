@@ -624,6 +624,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		0x04a88000, 0x4000, 0x38, 80, 2, 86, 36, 17279, 38399, 10
 	};
 	dt_prop(&w, "sapphire-fts", n7, sizeof(n7));
+	/* QUP wrapper, GCC m/s AHB + SE, pin pair, drive mA, SE SPI,
+	 * reset and AVDD polarity. GPIO80 is the panel IRQ, not SPI329. */
+	const uint32_t se2[] = { 0x04ac0000, 104, 105, 96, 6, 7, 2, 329, 1, 0 };
+	dt_prop(&w, "sapphire-se2", se2, sizeof(se2));
+	/* CX/GX GDSCs and KGSL clock specifiers, in DT order. Provider
+	 * numbers 1/2/3 denote GPUCC/GCC/RPMCC, never raw phandles. */
+	const uint32_t supplies[] = {
+		0x0599106c, 0x0599100c, 1,10, 1,7, 2,3, 1,0, 2,76, 1,4,
+		1,12, 3,8, 1,0, 2,76, 1,12, 2,77
+	};
+	dt_prop(&w, "sapphire-gpu-power", supplies, sizeof(supplies));
 #endif
 	/*
 	 * which machine this is, for the kernel (bsd/dev/board/board.c finds the board's row by it): a board

@@ -8,5 +8,6 @@
   "reset": [86, 1],
   "avdd": [36, 0],
   "contacts": 10,
+  "se2": [78381056, 104, 105, 96, 6, 7, 2, 329, 1, 0],
   "hardware_enabled": false
 }

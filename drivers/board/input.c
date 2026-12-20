@@ -215,49 +215,57 @@ sapphire_post(void *sink, unsigned type, unsigned id, unsigned x, unsigned y)
 	darwin_touch_post(type, id, x, y);
 }
 
-/* The board owner must have reset the panel and enabled the SE2 pins and
- * source clock. Set up FIFO I2C, identify the chip, and unwind on mismatch. */
+/* The owner supplies exclusive clock/pin/GPIO and IRQ operations. It must
+ * not register the worker until it can undo every completed transition. */
+static bool
+sapphire_fts_stage(void *arg, unsigned step, bool enable)
+{
+	struct sapphire_panel *panel = arg;
+	struct darwin_geni_i2c *bus = panel->controller;
+	if (step != N7_FIFO) return panel->transition(panel->owner, step, enable);
+	if (enable) {
+		if (!bus->se.base || bus->se.saved || bus->timing) return false;
+		if (!darwin_geni_i2c_setup(bus, 400000)) return true;
+	}
+	darwin_geni_i2c_release(bus);
+	return !enable;
+}
+
 int
-darwin_sapphire_fts_start(struct sapphire_panel *panel, struct darwin_geni_i2c *bus,
-    uint32_t se_phys, bool exclusive_powered)
+darwin_sapphire_fts_start(struct sapphire_panel *panel, uint32_t se_phys, bool exclusive)
 {
 	struct n7_resources p;
-	if (!sapphire_physical() || !exclusive_powered || !panel || panel->controller ||
-	    panel->touch.read || !bus || !bus->se.base || bus->se.saved || bus->timing ||
-	    !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
-	    !n7_match(&p) || se_phys != p.se) return ENODEV;
-	if (darwin_geni_i2c_setup(bus, 400000) ||
-	    !n7_probe(&panel->touch, &p, sapphire_geni_read, bus, sapphire_post, NULL)) {
-		darwin_geni_i2c_release(bus);
-		return ENXIO;
-	}
-	panel->controller = bus;
-	return 0;
+	struct n7_wiring w;
+	if (!sapphire_physical() || !exclusive || !panel || !panel->controller ||
+	    !panel->transition || !sapphire_resources("sapphire-fts", &p, sizeof(p)) ||
+	    !sapphire_resources("sapphire-se2", &w, sizeof(w)) || se_phys != p.se) return ENODEV;
+	return n7_resume(&panel->worker, &p, &w, sapphire_fts_stage, panel,
+	    sapphire_geni_read, panel->controller, sapphire_post, NULL) ? 0 : ENXIO;
 }
 
 void
 darwin_sapphire_fts_stop(struct sapphire_panel *panel)
 {
-	if (!panel || !panel->controller) return;
-	n7_stop(&panel->touch);
-	darwin_geni_i2c_release(panel->controller);
-	panel->controller = NULL;
+	if (panel) n7_suspend(&panel->worker);
 }
 
-/* Called on a worker in response to a falling edge, never at interrupt level. */
-int
-darwin_sapphire_fts_poll(struct sapphire_panel *panel)
+unsigned
+darwin_sapphire_fts_irq(struct sapphire_panel *panel, unsigned gpio)
 {
-	if (!panel || !panel->controller) return ENODEV;
-	if (n7_poll(&panel->touch)) return 0;
-	if (panel->touch.read) return EAGAIN;
-	darwin_sapphire_fts_stop(panel);
-	return EIO;
+	return panel ? n7_edge(&panel->worker, gpio) : 0;
 }
 
+int
+darwin_sapphire_fts_poll(struct sapphire_panel *panel, unsigned ticket)
+{
+	if (!panel || !panel->worker.held) return ENODEV;
+	if (n7_service(&panel->worker, ticket)) return 0;
+	return panel->worker.held ? EAGAIN : EIO;
+}
 #if CONFIG_VIRTIO_INPUT
 #include "sapphire_gpu_test.h"
 #include "sapphire_touch_test.h"
+#include "sapphire_irq_test.h"
 
 static int
 sysctl_sapphire_fts SYSCTL_HANDLER_ARGS
@@ -270,7 +278,13 @@ sysctl_sapphire_fts SYSCTL_HANDLER_ARGS
 	uint32_t events = 7;
 	if (!req->oldptr) return SYSCTL_OUT(req, &events, sizeof(events));
 	if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQUIRE)) return EBUSY;
-	int failed = sapphire_fts_run(&p, sapphire_post);
+	struct n7_wiring w;
+	if (!sapphire_resources("sapphire-se2", &w, sizeof(w))) return ENODEV;
+	int failed = n7_irq_run(&p, &w);
+	if (!failed) {
+		printf("PASS SE2 IRQ80 sleep wake stale 10 contacts 9 rollbacks\n");
+		failed = sapphire_fts_run(&p, sapphire_post);
+	}
 	if (failed) {
 		printf("N7 fixture failed at %d\n", failed);
 		return EIO;
