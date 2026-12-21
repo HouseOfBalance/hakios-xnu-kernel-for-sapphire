@@ -15,6 +15,7 @@
 
 extern int sapphire_geni_test(void);
 extern int sapphire_panel_test(void);
+extern int sapphire_provider_test(void);
 int main(void)
 {
     unsigned pixels[16] = {0};
@@ -30,6 +31,7 @@ int main(void)
         RUN(sapphire_cp_test(pixels));
         RUN(sapphire_fw_test(pixels));
         RUN(sapphire_dma_test(pixels));
+        RUN(sapphire_provider_test());
         for (unsigned j=0; j<16; j++)
             if (pixels[j] != 0xff20d000u+j*13) return 1;
         RUN(sapphire_hid_test(pixels));

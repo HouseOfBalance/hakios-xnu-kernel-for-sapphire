@@ -31,7 +31,8 @@ jobs:
       - name: Run GENI, A610 and HID driver checks on the host
         run: |
           clang -std=c11 -O2 -Wall -Wextra -Werror -DSAPPHIRE_QMP_TEST \
-            tools/sapphire_drivers.c tools/qemu-init/n7.c -o build/sapphire-ci/drivers
+            tools/sapphire_drivers.c tools/qemu-init/n7.c tools/qemu-init/a610_provider.c \
+            -o build/sapphire-ci/drivers
           build/sapphire-ci/drivers
       - name: Build and scan Darwin userspace
         run: SAPPHIRE_QMP_TEST=1 python3 -B tools/sapphire_root.py "$(llvm-config --bindir)" build/sapphire-ci/root.apfs

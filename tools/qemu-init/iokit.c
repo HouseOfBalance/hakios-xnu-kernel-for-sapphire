@@ -577,6 +577,7 @@ surface_blit(uint32_t *pixels, uint32_t width, uint32_t height)
 #include "../../userland/sapphire_hid.h"
 extern int sapphire_geni_test(void);
 extern int sapphire_panel_test(void);
+extern int sapphire_provider_test(void);
 
 /* A digitizer with report ID 1, tip switch, 7 pad bits, contact ID
  * and two unsigned 16-bit desktop axes. See MiniIOHIDResource.cpp. */
@@ -804,6 +805,12 @@ command_draw(int argc, char **argv)
 	}
 	say("PASS GPU PM4 write-copy-copy 16 rejected tails 768 pixels\n");
 #ifdef SAPPHIRE_QMP_TEST
+	int provider = sapphire_provider_test();
+	if (provider) {
+		say("FAIL A610 provider line "); say_number(provider); say("\n");
+		return;
+	}
+	say("PASS A610 provider SQE ZAP bank ASID revoke reset TLBI\n");
 	const char *gpu_name = "kern.darwin.sapphire_a610";
 	uint32_t stripe[16];
 	size_t bytes = sizeof(stripe);
