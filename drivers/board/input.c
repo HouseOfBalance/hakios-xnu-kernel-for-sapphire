@@ -149,6 +149,7 @@ SYSCTL_DECL(_kern_darwin);
 #ifdef XNU_ARMV80
 #include "mmio.h"
 #include "spmi.h"
+#include <vm/memory_types.h>
 #include <pexpert/device_tree.h>
 #include "board.h"
 #include "kconfig.h"
@@ -233,7 +234,9 @@ static uintptr_t
 khaje_map(void *ctx, unsigned pa)
 {
 	(void)ctx;
-	return ml_io_map(pa, K7_PAGE);
+	/* ml_io_map creates a permanent kernel entry. These temporary
+	 * device windows are released by khaje_unmap after sampling. */
+	return ml_io_map_unmappable(pa, K7_PAGE, VM_WIMG_IO);
 }
 
 static void
@@ -405,6 +408,78 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_a610, CTLTYPE_OPAQUE | CTLFLAG_RD |
     NULL, 0, sysctl_sapphire_a610, "S", "A610 RAM test on virt only");
 #endif
 
+
+#include "sapphire_observe.h"
+
+static uintptr_t sapphire_ro_map(unsigned page) { return khaje_map(NULL, page); }
+static void sapphire_ro_unmap(uintptr_t va) { khaje_unmap(NULL, va); }
+static unsigned sapphire_ro_load(uintptr_t va) { return khaje_read(NULL, va); }
+static uintptr_t sapphire_vm_page(unsigned page) { return page; }
+static void sapphire_vm_put(uintptr_t page) { (void)page; }
+static unsigned sapphire_vm_load(uintptr_t va) { return (unsigned)va ^ 0x12340000u; }
+
+/* Exercise XNU's real device-map lifetime on QEMU's PL011 peripheral ID.
+ * No Khaje address is mapped on virt. No UART data or control register. */
+static bool
+sapphire_vm_mapping_test(void)
+{
+	for (unsigned n = 0; n < 7; ++n) {
+		uintptr_t va = sapphire_ro_map(0x09000000);
+		if (!va) return false;
+		unsigned id = sapphire_ro_load(va + 0xfe0);
+		sapphire_ro_unmap(va);
+		if ((id & 0xff) != 0x11) return false;
+	}
+	printf("P12 virt PL011 ID 0x11 map/unmap x7\n");
+	return true;
+}
+
+/* Only init can request one bounded sample. No address, count or write
+ * command comes from userspace. Both the board and loader have to agree. */
+static int
+sysctl_sapphire_observe SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static const struct sapphire_ro board_io = { sapphire_ro_map, sapphire_ro_unmap, sapphire_ro_load };
+	static const struct sapphire_ro vm_io = { sapphire_vm_page, sapphire_vm_put, sapphire_vm_load };
+	static unsigned sampled;
+	unsigned result[1 + SAPPHIRE_SAMPLES] = {0};
+	struct n7_resources panel;
+	struct n7_wiring wires;
+	struct k7_layout pads;
+	struct khaje_gpu_profile gpu;
+	struct a610_layout clocks;
+	char psci[4];
+	if (proc_selfpid() != 1 || req->newptr) return EPERM;
+	if (!req->oldptr) return SYSCTL_OUT(req, result, sizeof(result));
+	if (req->oldlen != sizeof(result)) return EINVAL;
+	if (!sapphire_resources("sapphire-observe", result, sizeof(unsigned)) ||
+	    !sapphire_resources("psci-method", psci, sizeof(psci)) ||
+	    !sapphire_resources("sapphire-fts", &panel, sizeof(panel)) || !n7_match(&panel) ||
+	    !sapphire_resources("sapphire-se2", &wires, sizeof(wires)) || !n7_wired(&wires) ||
+	    !sapphire_resources("sapphire-touch-mmio", &pads, sizeof(pads)) ||
+	    pads.gcc != 0x1400000 || pads.gcc_size != 0x1f0000 || pads.tlmm != 0x400000 ||
+	    pads.tlmm_size != 0xc00000 || pads.parent_spi != 227 || pads.trigger != 4 ||
+	    pads.wrapper_size != 0x2000 ||
+	    !sapphire_resources("sapphire-a610", &gpu, sizeof(gpu)) || !khaje_matches(&gpu) ||
+	    !sapphire_resources("sapphire-gpu-mmio", &clocks, sizeof(clocks)) ||
+	    clocks.gcc != pads.gcc || clocks.gcc_bytes != pads.gcc_size ||
+	    clocks.gpucc != 0x5990000 || clocks.gpucc_bytes != 0x9000) return ENODEV;
+	const struct sapphire_ro *io;
+	if (result[0] == 2 && darwin_board_has(DARWIN_HAS_VIRTIO)) {
+		io = &vm_io;
+	} else if (result[0] == 1 && sapphire_physical() && !memcmp(psci, "smc", 4) &&
+	    CONFIG_SAPPHIRE_RAM_ONLY && !CONFIG_TOUCH_FTS && !CONFIG_ADRENO_A6XX &&
+	    !CONFIG_QCOM_UFS && !CONFIG_VIRTIO_BLK && !CONFIG_IOKIT_GPU) {
+		io = &board_io;
+	} else return ENODEV;
+	if (__atomic_exchange_n(&sampled, 1, __ATOMIC_ACQUIRE)) return EBUSY;
+	if (io == &vm_io && !sapphire_vm_mapping_test()) return EIO;
+	if (!sapphire_observe(io, result + 1)) return EIO;
+	return SYSCTL_OUT(req, result, sizeof(result));
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, sapphire_observe, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_sapphire_observe, "S", "One read-only Khaje GCC and TLMM sample");
 
 extern uint32_t gic_v3_sapphire_status(void);
 

@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 
+if os.environ.get('SAPPHIRE_RAM_SELFTEST') == os.environ.get('SAPPHIRE_QMP_TEST') == '1':
+    raise SystemExit('Choose the board RAM selftest or the QMP test')
+
 root = Path(__file__).resolve().parents[1]
 llvm, out = (Path(p).resolve() for p in sys.argv[1:])
 os.environ['IPHONEOS_DEPLOYMENT_TARGET'] = '16.5'
@@ -30,6 +33,7 @@ with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         run(llvm/('clang-23.exe' if os.name=='nt' else 'clang'), '--no-default-config', '-target', 'arm64-apple-darwin',
             '-mcpu=generic','-march=armv8-a+nolse','-mno-outline-atomics','-DSAPPHIRE_ADB_CONSOLE',
             *(['-DSAPPHIRE_QMP_TEST'] if os.environ.get('SAPPHIRE_QMP_TEST')=='1' else []),
+            *(['-DSAPPHIRE_RAM_SELFTEST'] if os.environ.get('SAPPHIRE_RAM_SELFTEST')=='1' else []),
             '-O2','-ffreestanding','-fno-builtin','-fno-stack-protector','-Wall','-Wextra',
             '-c', source, '-o',obj)
         objects.append(obj)

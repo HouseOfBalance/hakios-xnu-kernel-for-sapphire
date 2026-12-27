@@ -1,6 +1,6 @@
 /* Same provider path on Windows and in QMP launchd. All registers and
  * firmware are synthetic. This fixture never installs a hardware provider. */
-#ifdef SAPPHIRE_QMP_TEST
+#if defined(SAPPHIRE_QMP_TEST) || defined(SAPPHIRE_RAM_SELFTEST)
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>

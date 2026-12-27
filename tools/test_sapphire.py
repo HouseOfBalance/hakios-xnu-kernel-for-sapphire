@@ -12,6 +12,14 @@ IDS = [0, 1, 2, 3, 256, 257, 258, 259]
 
 
 class Sapphire(unittest.TestCase):
+    def test_khaje_temporary_mappings(self):
+        src = (ROOT / 'drivers/board/input.c').read_text()
+        mapper = src.split('khaje_map(void *ctx', 1)[1].split('}', 1)[0]
+        self.assertIn('ml_io_map_unmappable(pa, K7_PAGE, VM_WIMG_IO)', mapper)
+        self.assertNotIn('ml_io_map(', mapper)
+        self.assertIn('ml_io_unmap(va, K7_PAGE)', src)
+        self.assertIn('sapphire_vm_mapping_test()', src)
+
     def test_topology(self):
         socs, devices = boards.load()
         soc, board = socs['sapphire'], devices['sapphire']

@@ -804,6 +804,36 @@ command_draw(int argc, char **argv)
 		return;
 	}
 	say("PASS GPU PM4 write-copy-copy 16 rejected tails 768 pixels\n");
+#ifdef SAPPHIRE_RAM_SELFTEST
+	/* Only local fixtures. The board has neither QMP nor the virtual GPU sysctl. */
+	extern int sapphire_geni_test(void);
+	extern int sapphire_panel_test(void);
+	extern int sapphire_provider_test(void);
+	int step = sapphire_geni_test();
+	if (step) {
+		say("FAIL P11 RAM GENI line "); say_number(step); say("\n");
+		return;
+	}
+	say("PASS P11 RAM GENI FIFO\n");
+	step = sapphire_panel_test();
+	if (step) {
+		say("FAIL P11 RAM FT3519T line "); say_number(step); say("\n");
+		return;
+	}
+	say("PASS P11 RAM FT3519T 10 slots\n");
+	step = sapphire_provider_test();
+	if (step) {
+		say("FAIL P11 RAM A610 line "); say_number(step); say("\n");
+		return;
+	}
+	say("PASS P11 RAM A610 provider\n");
+	extern int sapphire_sample_test(void);
+	step = sapphire_sample_test();
+	if (step) {
+		say("FAIL P12 sample line "); say_number(step); say("\n");
+		return;
+	}
+#endif
 #ifdef SAPPHIRE_QMP_TEST
 	int provider = sapphire_provider_test();
 	if (provider) {

@@ -651,6 +651,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* Khaje GPUCC and GCC apertures. No ownership implied. */
 	const uint32_t gpu_mmio[] = { 0x05990000, 0x9000, 0x01400000, 0x1f0000 };
 	dt_prop(&w, "sapphire-gpu-mmio", gpu_mmio, sizeof(gpu_mmio));
+#ifdef SAPPHIRE_OBSERVE
+	/* One dependency snapshot. No permission to drive a pin or acquire a bus. */
+#ifdef SAPPHIRE_VM
+	dt_prop_u32(&w, "sapphire-observe", 2);
+#else
+	dt_prop_u32(&w, "sapphire-observe", 1);
+#endif
+#endif
 #endif
 	/*
 	 * which machine this is, for the kernel (bsd/dev/board/board.c finds the board's row by it): a board

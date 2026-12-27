@@ -1,6 +1,6 @@
 /* Compile the production FIFO and N7 paths against the workbench GENI
  * register model, both in a freestanding Darwin process and on the PC. */
-#ifdef SAPPHIRE_QMP_TEST
+#if defined(SAPPHIRE_QMP_TEST) || defined(SAPPHIRE_RAM_SELFTEST)
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
