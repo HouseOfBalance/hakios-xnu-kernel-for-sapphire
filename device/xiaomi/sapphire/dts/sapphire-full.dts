@@ -1,0 +1,201 @@
+/dts-v1/;
+
+#include "soc.dtsi"
+
+/*
+ * Xiaomi Redmi Note 13 4G (sapphire, model 23129RAA4G, SM6225 / Khaje).
+ * Grounded 100% in android.dtb + real silicon headers (zero personal data or serials).
+ */
+/ {
+	name = "sapphire";
+	description = "Xiaomi Redmi Note 13 4G (SM6225 Khaje)";
+	soc = "sm6225";
+	sku = "23129RAA4G";
+	nfc-populated = <0>; /* sapphire Global 23129RAA4G is non-NFC; sapphiren sibling sets <1> */
+
+	loader {
+		fb-base = <0x5c000000>;      /* splash_region@5c000000, 15 MiB */
+		fb-size = <0x00f00000>;
+		width = <1080>;
+		height = <2400>;
+		hole-x = <540>;
+		hole-y = <56>;
+		hole-r = <36>;
+	};
+
+	boot {
+		fastboot-product = "sapphire";
+		cpus = <8>;
+		bootargs = "-v", "var_store=1";
+	};
+
+	panel {
+		name = "n7_38_0c_0a_fhdp_video";
+		width = <1080>;
+		height = <2400>;
+		refresh-hz = <120 90 60>;
+		h-front-porch = <180>;
+		h-back-porch = <24>;
+		h-pulse-width = <16>;
+		v-front-porch = <20>;
+		v-back-porch = <10>;
+		v-pulse-width = <2>;
+		reset-gpio = <82>;
+		enable-pm6125-gpio = <9>;
+		esd-irq-gpio = <33>;
+	};
+
+	backlight {
+		type = "dcs";                /* bl_ctrl_dcs */
+		dcs-cmd = <0x51>;
+		min-level = <1>;
+		max-level = <2047>;          /* DCS 51 07 FF (inverted-dbv + DSI LE) */
+		als-auto-brightness = <1>;
+	};
+
+	touch {
+		compatible = "focaltech,fts";
+		ic = "FT3519T";
+		i2c-bus = <0x04a88000>;      /* QUP0 SE2 */
+		i2c-addr = <0x38>;
+		irq-gpio = <80>;
+		reset-gpio = <86>;
+		avdd-gpio = <36>;
+		xmax = <17279>;              /* N7 16x subpixel grid (sapphire_fts.h) */
+		ymax = <38399>;
+		slots = <10>;
+		dt2w-supported = <1>;
+		dt2w-reg = <0xd0>;           /* bit 0 enable */
+		dt2w-output-reg = <0xd3>;
+		dt2w-gesture-code = <0x24>;
+	};
+
+	buttons {
+		power-spmi-sid = <0>;        /* PM6125 pon@800 RT_STS +0x810 bit 0, KEY_POWER 116 */
+		power-pon-periph = <0x08>;
+		voldown-pon-type = <1>;      /* PM6125 pon@800 RT_STS +0x810 bit 1, KEY_VOLUMEDOWN 114 */
+		volup-pm6125-gpio = <5>;     /* gpio_keys/vol_up, active-low */
+	};
+
+	haptic {
+		compatible = "qcom,qpnp-vibrator-ldo";
+		spmi-sid = <3>;              /* PM7250B slave 3 */
+		periph = <0x53>;             /* PPID 0x353, VSET +0x40/+0x41 u16 LE mV, EN +0x46 bit7 */
+		vmax-mv = <3000>;
+	};
+
+	battery {
+		compatible = "qcom,pm7250b-qg";
+		spmi-sid = <2>;              /* PM7250B slave 2 */
+		qg-periph = <0x48>;          /* PPID 0x248: +0xBF MSOC, +0xC0 Vraw, +0xC2 Iraw */
+		smb5-compatible = "qcom,pm7250b-smb5";
+		/* smb1355@8/@c disabled in real android.dtb; enabled DT charger candidates on i2c@4a84000 are sc8541@6a & bq25960@65 (population unverified without live I2C probe) */
+		pm6125-temp-alarm-ppid = <0x024>;
+		pm7250b-temp-alarm-ppid = <0x224>;
+		capacity-mah = <5000>;
+	};
+
+	camera {
+		/* PM8008@8/@9 disabled in real android.dtb; rails use cam_vio (TLMM GPIO 54) + board GPIOs */
+		cam-vio-gpio = <54>;
+		cci0-m0-pins = <22 23>;      /* SDA, SCL */
+		cci0-m1-pins = <29 30>;      /* SDA, SCL */
+		darwin-sensor = "wide";
+		darwin-front = "front";
+
+		sensor@0 {
+			name = "wide";
+			chip = "S5KHM6";
+			position = "back";
+			roll-angle = <270>;      /* DTB roll; Android orientation=90 */
+			bayer = <1>;             /* GRBG */
+			width = <4000>;
+			height = <3000>;
+			cci-master = <0>;
+			csiphy-sd-index = <0>;   /* DTB [0, 2, 1, 1] */
+			mclk-gpio = <20>;
+			mclk-gcc-clk = <24>;
+			reset-gpio = <18>;
+			power-gpios = <26 85>;   /* VANA/VDIG */
+		};
+
+		sensor@1 {
+			name = "front";
+			chip = "OV16A1Q";        /* alternate SKU: GC16B3C */
+			position = "front";
+			roll-angle = <270>;
+			bayer = <3>;             /* BGGR */
+			width = <2304>;
+			height = <1728>;
+			cci-master = <1>;
+			csiphy-sd-index = <2>;   /* DTB [0, 2, 1, 1] */
+			mclk-gpio = <21>;
+			mclk-gcc-clk = <26>;
+			reset-gpio = <24>;
+			pm6125-gpio = <2>;
+			pm7250b-gpio = <3>;
+		};
+
+		sensor@2 {
+			name = "ultra-wide";
+			chip = "S5K4H7";
+			position = "back";
+			roll-angle = <90>;
+			bayer = <1>;             /* GRBG */
+			width = <3264>;
+			height = <2448>;
+			cci-master = <1>;
+			csiphy-sd-index = <1>;   /* DTB [0, 2, 1, 1] */
+			mclk-gpio = <27>;
+			mclk-gcc-clk = <28>;
+			reset-gpio = <19>;
+			pm6125-gpio = <2>;
+			pm7250b-gpio = <3>;
+		};
+
+		sensor@3 {
+			name = "macro";
+			chip = "SC202PCS";
+			position = "back";
+			roll-angle = <90>;
+			bayer = <3>;             /* BGGR */
+			width = <1600>;
+			height = <1200>;
+			cci-master = <0>;
+			csiphy-sd-index = <1>;   /* DTB [0, 2, 1, 1] */
+			mclk-gpio = <28>;
+			mclk-gcc-clk = <30>;
+			reset-gpio = <68>;
+			pm6125-gpio = <2>;
+			power-gpios = <34>;
+		};
+	};
+
+	torch {
+		compatible = "qcom,camera-flash";
+		type = "gpio-dual-binary";   /* ENM=PM6125.8, ENF=TLMM93: torch=[1,0], flash=[1,1], off=[0,0] */
+		enm-pm6125-gpio = <8>;
+		enf-tlmm-gpio = <93>;
+		max-battery-temp-dc = <480>; /* 48.0 C cut-off, 46.0 C resume */
+		resume-battery-temp-dc = <460>;
+	};
+
+	audio-board {
+		codec = "wcd937x";           /* SoundWire logical slaves rx=0xa01170224, tx=0xa01170223 (NOT MMIO) */
+		wcd-rx-swr-addr = <0x0a 0x01170224>;
+		wcd-tx-swr-addr = <0x0a 0x01170223>;
+		/* wsa881x@e/@44 disabled in real android.dtb; enabled DT amp candidates on i2c@4a84000 are fs16xx@34/@35 & aw87xxx_pa@58/@5b (population unverified without live I2C probe) */
+		tuning-profile = "N104";
+	};
+
+	bluetooth {
+		compatible = "qcom,wcn3990";
+		sw-ctrl-gpio = <87>;
+		uart-base = <0x04a8c000>;
+	};
+
+	nfc {
+		compatible = "st,st21nfc";
+		status = "disabled";         /* Enabled only on sapphiren hardware SKU */
+	};
+};

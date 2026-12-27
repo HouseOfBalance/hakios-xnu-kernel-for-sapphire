@@ -1,0 +1,161 @@
+/dts-v1/;
+
+/*
+ * Qualcomm SM6225 (Khaje) SoC device tree for iOS 27.2 (xnu-uefi / hackios-xnu-kernel).
+ * Every MMIO base, size, GDSC register, clock ID, SPMI region, and GIC SPI is extracted verbatim
+ * from real Redmi Note 13 4G (sapphire) android.dtb
+ * (sha256: ced7be19813eaca073a0f2eccb87efebeafef29db326334ed67727558a659921)
+ * and cross-audited against xiaomi-6225-AD@e4364809 & kernel_xiaomi_sapphire-modules@1f526a6.
+ */
+/ {
+	name = "sm6225";
+	description = "Qualcomm SM6225 (Khaje)";
+
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		gic-dist = <0x0f200000>;
+		gic-dist-size = <0x00010000>;
+		gic-redist = <0x0f300000>;
+		gic-redist-size = <0x00100000>;
+		cores = <8>;
+		mpidrs = <0 1 2 3 0x100 0x101 0x102 0x103>;
+		small-cores = <0xf>;
+		psci = "smc";
+	};
+
+	pins {
+		compatible = "qcom,khaje-pinctrl";
+		tlmm = <0x00400000>;
+		tlmm-size = <0x00c00000>;
+		summary-spi = <227>;
+	};
+
+	clocks {
+		gcc = <0x01400000>;
+		gcc-size = <0x001f0000>;
+		gpucc = <0x05990000>;
+		gpucc-size = <0x00009000>;
+		dispcc = <0x05f00000>;
+		dispcc-size = <0x00020000>;
+		xo-hz = <19200000>;
+	};
+
+	spmi {
+		compatible = "qcom,spmi-pmic-arb";
+		core = <0x01c40000>;
+		core-size = <0x00001100>;
+		chnls = <0x01e00000>;
+		chnls-size = <0x02000000>;
+		obsrvr = <0x03e00000>;
+		obsrvr-size = <0x00100000>;
+		intr = <0x03f00000>;
+		intr-size = <0x000a0000>;
+	};
+
+	qupv3-0 {
+		wrapper = <0x04ac0000>;
+		se1-i2c = <0x04a84000>;      /* SMB1355, WSA881x (PM8008 disabled in DTB) */
+		se2-i2c = <0x04a88000>;      /* Touch FT3519T, SPI 329, GCC clk 96 */
+		se2-spi = <329>;
+		se3-bt-uart = <0x04a8c000>;  /* WCN3990 Bluetooth HS-UART, GCC clk 98 */
+		se4-debug-uart = <0x04a90000>;
+	};
+
+	gpu {
+		compatible = "qcom,adreno-610.1", "qcom,kgsl-3d0";
+		model = "Adreno610v2";
+		chip-id = <0x06010001>;
+		reg-base = <0x05900000>;
+		reg-size = <0x00090000>;
+		cx-dbgc = <0x05961000>;
+		cx-dbgc-size = <0x00000800>;
+		smmu = <0x059a0000>;
+		smmu-size = <0x00010000>;
+		smmu-tcu = <0x059c2000>;
+		irq-spi = <177>;
+		gpucc = <0x05990000>;
+		gdsc-vdd = <0x0599100c>;
+		gdsc-vddcx = <0x0599106c>;
+		gmem-bytes = <135168>;       /* 132 KiB per adreno-gpulist.h:1499-1514 */
+		va-bits = <32>;
+		skip-init = <1>;
+		sqe-fw = "a630_sqe.fw";
+		zap-fw = "a610_zap.mdt";
+	};
+
+	display {
+		compatible = "qcom,sde-kms";
+		mdp = <0x05e00000>;
+		mdp-size = <0x0008f030>;
+		vbif = <0x05eb0000>;
+		sid = <0x05e8f000>;
+		mdp-intf0 = <0x05e6b800>;
+		dsi0-ctrl = <0x05e94000>;
+		dsi0-ctrl-size = <0x00000400>;
+		dispcc = <0x05f00000>;
+		gdsc-sde = <0x05f01004>;     /* reg=<0x05f01004 4> of /soc/qcom,gdsc@5f03000 (mdss_core_gdsc) */
+		irq-spi = <186>;
+	};
+
+	camera {
+		/* SM6225 uses Titan-FE (TFE530) + CSID530 + CSIPHY v1.2.1 + CCI0 v1.2; clocks live in GCC */
+		camss-top = <0x05c11000>;
+		camnoc = <0x05c13000>;
+		camss-gdsc = <0x01458004>;
+		cci0 = <0x05c1b000>;
+		cci0-size = <0x00001000>;
+		cci0-spi = <206>;
+		csiphy0 = <0x05c52000>;
+		csiphy0-spi = <72>;
+		csiphy1 = <0x05c54000>;
+		csiphy1-spi = <73>;
+		csiphy2 = <0x05c56000>;
+		csiphy2-spi = <74>;
+		tfe0 = <0x05c6e000>;
+		tfe0-spi = <211>;
+		csid0-spi = <210>;
+		tfe1 = <0x05c75000>;
+		tfe1-spi = <213>;
+		csid1-spi = <212>;
+		tfe2 = <0x05c7c000>;
+		tfe2-spi = <78>;
+		csid2-spi = <77>;
+	};
+
+	thermal {
+		compatible = "qcom,tsens24xx";
+		srot = <0x04410000>;
+		tm = <0x04411000>;
+		tm-status-off = <0x00a0>;    /* TM + 0xA0 + 4 * sensor_id */
+		tm-trdy-off = <0x00e4>;
+		sensor-ids = <6 7 8 9 10 11 12 14 15>;
+	};
+
+	cpufreq {
+		compatible = "qcom,cpufreq-hw";
+		block = "osm";
+		domain0 = <0x0f521000>;      /* 4x Kryo 265 Silver (LITTLE) */
+		domain1 = <0x0f523000>;      /* 4x Kryo 265 Gold (BIG) */
+		domain-size = <0x00001000>;
+		max-lut-entries = <12>;      /* verified from real android.dtb */
+	};
+
+	audio {
+		compatible = "qcom,bengal-asoc-snd";
+		bolero-rx = <0x0a600000>;
+		bolero-rx-swr-spi = <297>;
+		bolero-tx = <0x0a620000>;
+		bolero-va = <0x0a730000>;
+		bolero-va-swr-spi = <296>;
+		bolero-va-wake-spi = <79>;
+	};
+
+	connectivity {
+		icnss-base = <0x0c800000>;
+		icnss-size = <0x00800000>;
+		icnss-spis = <358 359 360 361 362 363 364 365 366 367 368 369>;
+		wlan-msa-base = <0x51900000>;
+		wlan-msa-size = <0x00100000>;
+	};
+};
