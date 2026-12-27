@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/private/var/root</string>
+		<key>PATH</key>
+		<string>/darwin/bin:/var/jb/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>SHELL</key>
+		<string>/darwin/bin/sh</string>
+	</dict>
+	<key>GroupName</key>
+	<string>wheel</string>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.darwin.sshd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/darwin/bin/dropbear</string>
+		<string>-F</string>
+		<string>-s</string>
+		<string>-p</string>
+		<string>0.0.0.0:22</string>
+		<string>-P</string>
+		<string>/private/var/run/dropbear.pid</string>
+		<string>-r</string>
+		<string>/darwin/etc/ssh/dropbear_ed25519_host_key</string>
+		<string>-D</string>
+		<string>/darwin/etc/ssh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/dropbear.log</string>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/dropbear.log</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

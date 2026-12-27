@@ -1,0 +1,7 @@
+# Sapphire iOS 27.2 internal SSH + persistent /private/var (var_store / var_apfs)
+/darwin/bin/var_store watch &
+/darwin/bin/net_test wifi
+/darwin/bin/dropbear -F -s -p 0.0.0.0:22 -P /private/var/run/dropbear.pid -r /darwin/etc/ssh/dropbear_ed25519_host_key -D /darwin/etc/ssh &
+/darwin/bin/net_test announce en0 5 &
+/darwin/bin/net_test waitaddr en0 120
+/darwin/bin/net_test show

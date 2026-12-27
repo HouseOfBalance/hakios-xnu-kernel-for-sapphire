@@ -1,0 +1,11 @@
+127.0.0.1	localhost
+255.255.255.255	broadcasthost
+::1		localhost
+146.75.119.6	amp-api.apps.apple.com
+146.75.119.6	amp-api-edge.apps.apple.com
+146.75.119.6	amp-api-search-edge.apps.apple.com
+17.253.39.131	is1-ssl.mzstatic.com
+17.253.39.131	is2-ssl.mzstatic.com
+17.253.39.133	is3-ssl.mzstatic.com
+17.253.39.134	is4-ssl.mzstatic.com
+17.253.39.131	is5-ssl.mzstatic.com
