@@ -368,6 +368,8 @@ D:	Documentation/writing-a-driver.md
 SAPPHIRE
 F:	drivers/board/khaje_gpu.h
 F:	drivers/board/sapphire_*.h
+F:	drivers/board/sapphire_*.c
+F:	device/xiaomi/sapphire/
 F:	tools/a610/
 F:	tools/sapphire-user/
 F:	tools/sapphire_*

@@ -55,6 +55,6 @@ phone is in `darwin/tools/`.
 | `ios/`, `opencore.sh`, `opencore-kit.py` | Image and OpenCore packaging tools |
 | `sapphire-user/`, `sapphire_root.py` | Build the RAM root and its programs |
 | `sapphire_ci.py`, `sapphire_isa.py` | Host checks and ARMv8.0 instruction scan |
-| `sapphire_drivers.c`, `sapphire_smp.c` | Driver and split-cluster test programs |
+| `sapphire_drivers.c`, `sapphire_rgba.h`, `sapphire_smp.c` | Driver, RGBA reference and split-cluster test programs |
 | `sapphire_touch.py` | Compare the saved panel description with the board |
 | `test_sapphire.py`, `test_sapphire_ci.py`, `test_sapphire_probe.py` | Board, CI and probe regression tests |
