@@ -383,6 +383,11 @@ F:	arch/arm64/boot/dts/sapphire/
 T:	tools/test_sapphire.py
 T:	tools/test_sapphire_ci.py
 D:	arch/arm64/boot/dts/sapphire/README.md
+D:	Documentation/sapphire/README.md
+D:	Documentation/sapphire/hardware-sm6225.md
+D:	Documentation/sapphire/build-and-ci.md
+D:	Documentation/sapphire/boot-and-usage.md
+D:	Documentation/sapphire/agent-continuation.md
 
 SECURITY AND CRYPTOGRAPHY
 F:	security/

@@ -2,6 +2,7 @@
 
 | Document | What it answers |
 | --- | --- |
+| [sapphire/README.md](sapphire/README.md) | Complete Sapphire (Xiaomi Redmi Note 13 4G, SM6225 / Khaje) handoff suite: verified hardware map, build/CI, QEMU & RAM-only real-device boot, internal SSH/SFTP, touchless HID, Face2D, and AI agent continuation roadmap. |
 | [sapd](../tools/sapd/README.md) | What the on-device SAP signer is for, where its parts come from, how to build it on Linux, put it into the phone's images and check that it works; the App Store catalog's settings. |
 | [layout.md](layout.md) | Where everything is: each directory, and which directory of the kernel's tree it is. |
 | [architecture.md](architecture.md) | How the boot chain, the kernel, the loader and Darwin user space fit together; what is data, what is a driver, what is the same for every device; what is not in the repository. |

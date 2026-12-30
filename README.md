@@ -28,7 +28,8 @@ The [Sapphire workflow](.github/workflows/sapphire.yml) builds the loader and Da
 the source tree and runs a small seven-core PSCI probe. The full XNU boot uses a separately built kernel,
 OpenDuet and a RAM disk on a local machine. No private boot images are needed by the public workflow.
 
-More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
+More: **[Sapphire handoff guide](Documentation/sapphire/README.md)** (complete hardware map, build, boot, SSH/touchless usage, and continuation roadmap),
+[booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
 [images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
 
 ## Build
